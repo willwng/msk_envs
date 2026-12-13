@@ -8,7 +8,7 @@ from msk_envs.train.common import RunPaths, evaluate_policy, make_logging_helper
 from msk_envs.train.nets.normalizers import EmpiricalNormalization, RewardNormalizer
 from msk_envs.train.nets.optimizer import make_optimizer
 from msk_envs.train.nets.ppo_networks import PPOActor, PPOCritic
-from msk_envs.train.utils import TensorAverageMeterDict, mark_step
+from msk_envs.train.utils import TensorAverageMeterDict, cpu_state, mark_step
 from .config import PPOConfig
 from .rollout_storage import RolloutStorage
 
@@ -181,6 +181,8 @@ class PPOTrainer:
             "actor_optimizer_state_dict": self.actor_optimizer.state_dict(),
             "critic_optimizer_state_dict": self.critic_optimizer.state_dict(),
         }
+        if self.reward_normalizer is not None:
+            state["reward_normalizer_state"] = cpu_state(self.reward_normalizer.stats_state_dict())
         save_checkpoint(path, self.global_step, self.cfg, state)
 
     def load_checkpoint(self, path: str) -> int:
@@ -193,6 +195,11 @@ class PPOTrainer:
             self.critic_optimizer.load_state_dict(checkpoint["critic_optimizer_state_dict"])
         else:  # saved with a single optimizer over the actor and critic
             logger.warning("Checkpoint has no per-network optimizer state; starting the optimizers fresh")
+        if self.reward_normalizer is not None:
+            if "reward_normalizer_state" in checkpoint:
+                self.reward_normalizer.load_stats_state_dict(checkpoint["reward_normalizer_state"])
+            else:  # saved before reward normalizer stats were checkpointed
+                logger.warning("Checkpoint has no reward normalizer state; reward scaling restarts from scratch")
         return checkpoint.get("global_step", 0)
 
     def train(self) -> None:

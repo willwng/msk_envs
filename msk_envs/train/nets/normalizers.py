@@ -143,3 +143,11 @@ class RewardNormalizer(nn.Module):
 
     def forward(self, rewards: torch.Tensor) -> torch.Tensor:
         return self._scale_reward(rewards)
+
+    def stats_state_dict(self) -> dict:
+        """ State to checkpoint: the return statistics, without the per-env running return G (restarts with the envs) """
+        return {k: v for k, v in self.state_dict().items() if k != "G"}
+
+    def load_stats_state_dict(self, state: dict) -> None:
+        """ Restore the return statistics from stats_state_dict, restarting the running return G at 0 """
+        self.load_state_dict({**state, "G": torch.zeros(1, device=self.G.device)})

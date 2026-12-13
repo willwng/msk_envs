@@ -101,6 +101,7 @@ class MSKEnv:
             requires_visuals=requires_visuals,
             muscle_fn_path=(resolve_model_path(env_config.muscle_function_path)
                             if env_config.use_function_based_path else None),
+            fused=env_config.fused_CUDA,
         )
         # How to load the model again with geometry muscle paths, for drawing them (see recording/muscle_paths.py)
         self.geometry_model_spec = {
@@ -163,8 +164,10 @@ class MSKEnv:
             integrator_use_inf_norm=env_config.integrator_use_inf_norm,
             use_implicit_damping=env_config.use_implicit_damping,
             use_implicit_friction_damping=env_config.use_implicit_friction_damping,
+            use_linearly_implicit_fibers=env_config.use_linearly_implicit_fibers,
             step_estimator=env_config.integrator_step_estimator,
         )
+        self._modify_model()
         bolt.reinitialize_model(self.m, self.d)
 
     def _bind_state(self) -> None:
@@ -299,6 +302,9 @@ class MSKEnv:
 
     def _add_colliders(self, env_config: EnvConfig) -> None:
         """ Add colliders to self.load_result.colliders. Runs before the model is (re)initialized """
+
+    def _modify_model(self) -> None:
+        """ Task-specific changes to self.m (e.g. joint limits). Runs after the config's model modifications """
 
     def _upon_reset_pre_sim(self, reset_mask: torch.Tensor) -> None:
         """ Additional reset behavior. Occurs before sim reset """

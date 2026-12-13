@@ -41,6 +41,15 @@ def muscle_passive_penalty(muscle_passive_multipliers: torch.Tensor, threshold: 
     return excess_penalty.sum(dim=1)
 
 
+def self_collision_penalty(body_self_collision_forces: torch.Tensor, body_ids: list[int] | None = None):
+    """
+    Normal force of body-body contacts (excluding the ground) on [body_ids] (all bodies if None). Each contact adds its
+    force to both of its bodies, so the sum is halved: a contact between two of [body_ids] counts once
+    """
+    forces = body_self_collision_forces if body_ids is None else body_self_collision_forces[:, body_ids]
+    return forces.sum(dim=1) / 2.0
+
+
 def has_fallen(root_pos: torch.Tensor, ground_rotation: torch.Tensor, min_root=MIN_ROOT_HEIGHT):
     # Find height of root wrst ground
     ground_vertical = compute_ground_height(root_pos, ground_rotation)

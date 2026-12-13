@@ -69,10 +69,12 @@ class BaseArgs:
             if hasattr(self.env_config, field_name)
         }
 
-        # Apply all environment task overrides
+        # Apply all environment task overrides (an unknown key is a typo, which would otherwise be silently ignored)
+        unknown_keys = set(overrides) - valid_fields
+        if unknown_keys:
+            raise ValueError(f"Unknown env override(s) {sorted(unknown_keys)} for {type(self.env_config).__name__}")
         for key, task_default_value in overrides.items():
-            if hasattr(self.env_config, key):
-                setattr(self.env_config, key, task_default_value)
+            setattr(self.env_config, key, task_default_value)
 
         # Re-apply the command line changes on top of the overrides
         for key, user_cli_value in saved_cli_changes.items():
@@ -164,7 +166,7 @@ class SprintBlockStartConfig(LaneConfig):
             delta_t=1.0 / 30.0,
             max_episode_duration=10.0,
             apply_start_noise=False,
-            swap_lr=False,
+            apply_swap_lr=False,
             default_activation=0.01,
         )
 
@@ -239,7 +241,7 @@ class HopConfig(LaneConfig):
             env_variant=DerivedEnv.HOP,
             delta_t=1.0 / 30.0,
             max_episode_duration=10.0,
-            swap_lr=False,
+            apply_swap_lr=False,
         )
 
 
@@ -253,7 +255,7 @@ class CariocaConfig(LaneConfig):
             delta_t=1.0 / 30.0,
             max_episode_duration=10.0,
             apply_start_noise=False,
-            swap_lr=False,
+            apply_swap_lr=False,
         )
 
 

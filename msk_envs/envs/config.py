@@ -51,6 +51,8 @@ class EnvConfig:
     """ Minimum step size for adaptive integrator """
     integrator_step_estimator: bolt.StepEstimator = bolt.StepEstimator.PI_CONTROL
     """ Step estimator (INTEGRAL_CONTROL, PI_CONTROL) """
+    fused_CUDA: bool = True
+    """ Whether to use fused CUDA kernels for sim """
 
     # --- Model articulation properties ---
     model_path: str = ""
@@ -65,6 +67,8 @@ class EnvConfig:
     """ Whether to integrate joint damping implicitly """
     use_implicit_friction_damping: bool = False
     """ Whether to integrate friction damping implicitly (can speed up Hunt-Crossley contacts) """
+    use_linearly_implicit_fibers: bool = True
+    """ Whether stiff compliant fibers take a linearly implicit step """
     use_linear_stop: bool = False
     """ Whether to use LinearStop force instead of CoordinateLimitForce """
 
@@ -148,7 +152,7 @@ class EnvConfigSprinter(EnvConfig):  # Setup used for publication
     muscle_function_path: str = "sprinter/sprinter_model_fn.xml"
     contact_params_path: str = "sprinter/contact_params/contact_params.yaml"
     starting_pose_path: str = "sprinter/poses/starting_pose_stand.yaml"
-    ignore_short_elastic_tendons: bool = True
+    ignore_short_elastic_tendons: bool = False
 
     use_implicit_damping: bool = False
     use_implicit_friction_damping: bool = True
@@ -156,7 +160,7 @@ class EnvConfigSprinter(EnvConfig):  # Setup used for publication
     muscle_multiplier: float = 2.0
     muscle_v_max: float = 12.0
     armature: float = 1e-3
-    integrator_accuracy: float = 1.0
+    integrator_accuracy: float = 0.01
 
 
 @dataclass

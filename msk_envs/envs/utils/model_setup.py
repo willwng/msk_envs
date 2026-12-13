@@ -2,6 +2,7 @@ import bolt
 import torch
 import warp as wp
 from bolt import ModelLoadResult, Model
+from bolt.types import CoordinateLimitForce
 
 from msk_envs.envs.utils.contact_params import parse_contact_params
 
@@ -103,6 +104,30 @@ class ModelInitializer:
         bolt.set_use_linear_stop(m, use_linear_stop)
 
     @staticmethod
+    def modify_coordinate_limit_upper(
+            m: Model,
+            load_result: ModelLoadResult,
+            upper_limits: dict[str, float],
+    ) -> None:
+        """ Set the upper limit (rad) of the CoordinateLimitForce of each coordinate name in [upper_limits] """
+        qpos_ids = {load_result.qpos_id_lookup[name]: name for name in upper_limits}
+        limit_forces = m.coordinate_limit_force.numpy()
+        modified = set()
+        for limit_force in limit_forces:
+            name = qpos_ids.get(int(limit_force["qpos_adr"]))
+            if name is not None:
+                limit_force["qpos_range"][1] = upper_limits[name]
+                modified.add(name)
+        assert modified == set(upper_limits), f"No limit force on {sorted(set(upper_limits) - modified)}"
+        # Copy in place, so anything already holding the array (e.g. a CUDA graph) sees the new limits
+        m.coordinate_limit_force.assign(
+            wp.array(limit_forces, dtype=CoordinateLimitForce, device=m.coordinate_limit_force.device))
+        # Keep the reported joint limits (for analytics) in sync
+        for name, upper in upper_limits.items():
+            lower = load_result.limit_id_lookup[name][0]
+            load_result.limit_id_lookup[name] = (lower, upper)
+
+    @staticmethod
     def modify_physics(
             m: Model,
             gravity: float,
@@ -118,6 +143,7 @@ class ModelInitializer:
             integrator_use_inf_norm: bool,
             use_implicit_damping: bool,
             use_implicit_friction_damping: bool,
+            use_linearly_implicit_fibers: bool,
             step_estimator: bolt.StepEstimator,
     ) -> None:
         bolt.set_integrator_accuracy(m, integrator_accuracy)
@@ -126,6 +152,7 @@ class ModelInitializer:
 
         bolt.set_implicit_damping(m, use_implicit_damping)
         bolt.set_implicit_friction_damping(m, use_implicit_friction_damping)
+        bolt.set_linearly_implicit_fibers(m, use_linearly_implicit_fibers)
 
         bolt.set_step_estimator(m, step_estimator)
 
