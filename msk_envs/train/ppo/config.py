@@ -97,10 +97,10 @@ class PPOConfig:
     use_layer_norm: bool = True
     """whether to apply LayerNorm after each hidden linear layer"""
 
-    init_std: float = 3.0
+    init_std: float = 1.0
     """initial standard deviation of the action noise"""
 
-    init_action_bias: float = 0.0
+    init_action_bias: float = -0.8
     """initial mean muscle action (output-layer bias); actions map to excitations (a + 1) / 2, so -0.8 starts muscles
     at 0.1. Non-muscle actuators (e.g. the mtp motors) keep 0, their rest"""
 
