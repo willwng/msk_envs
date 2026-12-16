@@ -271,15 +271,16 @@ class MSKEnv:
         self.fk_graph = self.build_graph(bolt.fk)
         self.reset_graph = self.build_graph(bolt.reset)
 
-    def launch_sim_step(self):
-        """ Launch simulator step(s), integrating sim until RL env step size """
+    def launch_sim_step(self, *, synchronize: bool = True) -> None:
+        """Advance to the next control time. Async callers must wait before reading simulator state."""
         for _ in range(self.sim_steps_per_env_step):
             bolt.increment_next_time(self.m, self.d, self.delta_t_sim)
             if self.cuda_graph:
                 wp.capture_launch(self.step_graph)
             else:
                 bolt.step(self.m, self.d)
-        wp.synchronize()
+        if synchronize:
+            wp.synchronize()
 
     def launch_sim_reset(self):
         """ Launch simulator reset """
@@ -482,6 +483,10 @@ class MSKEnv:
         """ External step call """
         self.pre_sim_step(actions)
         self.launch_sim_step()
+        return self.post_sim_step()
+
+    def post_sim_step(self):
+        """Collect metrics, rewards and observations once Bolt has finished."""
         self.update_metrics()
         return self.rl_step()
 
