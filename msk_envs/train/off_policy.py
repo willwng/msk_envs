@@ -5,6 +5,7 @@ from typing import Callable
 import torch
 import torch.nn as nn
 import tqdm
+import warp as wp
 from loguru import logger
 from torch.amp import autocast
 
@@ -23,6 +24,7 @@ class OffPolicyTrainer:
      3. log, checkpoint and evaluate at their intervals
 
     Subclasses build their networks in __init__ (after calling super().__init__) and implement the hooks below.
+    With async_training, updates use the previous replay contents while Bolt advances the current action.
     """
 
     include_final_step: bool = False
@@ -109,7 +111,7 @@ class OffPolicyTrainer:
 
     # --- Loop ---
 
-    def _update(self, info: dict) -> None:
+    def _update(self) -> None:
         cfg = self.cfg
         batch_size = max(cfg.batch_size // cfg.num_envs, 1)
         with self.logging_helper.record_learn_time():
@@ -134,17 +136,51 @@ class OffPolicyTrainer:
         if getattr(cfg, "checkpoint_path", ""):
             self.global_step = self.load_checkpoint(cfg.checkpoint_path)
 
+        async_training = getattr(cfg, "async_training", False)
+        if async_training:
+            if self.device.type != "cuda" or not envs.cuda_graph:
+                raise ValueError("Async training requires a CUDA environment with CUDA graphs enabled.")
+            learner = torch.cuda.current_stream(self.device)
+            simulation = torch.cuda.Stream(device=self.device)
+            warp_simulation = wp.stream_from_torch(simulation)
+
         obs = envs.reset()
+        if async_training:
+            # Bolt produces into the back buffer while the front remains valid for replay.
+            obs, back = obs.clone(), torch.empty_like(obs)
         dones = None
         pbar = tqdm.tqdm(total=cfg.num_learning_iterations, initial=self.global_step)
         while self.global_step < cfg.num_learning_iterations or (
                 self.include_final_step and self.global_step == cfg.num_learning_iterations):
             mark_step()
+            overlap = async_training and self.rb.ptr >= max(1, cfg.learning_starts)
             with self.logging_helper.record_collection_time():
                 with torch.no_grad(), self.amp():
                     actions = self.explore(self.normalize_obs(obs), dones)
 
-                next_obs, rewards, terminated, truncations, info = envs.step(actions)
+                if async_training:
+                    envs.pre_sim_step(actions)
+                    simulation.wait_stream(learner)
+                    with wp.ScopedStream(warp_simulation):
+                        envs.launch_sim_step(synchronize=False)
+                else:
+                    next_obs, rewards, terminated, truncations, info = envs.step(actions)
+
+            if async_training:
+                try:
+                    if overlap:
+                        self._update()
+                    with (
+                        self.logging_helper.record_collection_time(),
+                        torch.cuda.stream(simulation),
+                        wp.ScopedStream(warp_simulation),
+                    ):
+                        result, rewards, terminated, truncations, info = envs.post_sim_step()
+                        next_obs = back.copy_(result)
+                finally:
+                    learner.wait_stream(simulation)
+
+            with self.logging_helper.record_collection_time():
                 collect_experience(
                     rb=self.rb, obs=obs, actions=actions, next_obs=next_obs, rewards=rewards,
                     terminated=terminated, truncations=truncations, info=info,
@@ -153,11 +189,14 @@ class OffPolicyTrainer:
 
                 dones = (terminated + truncations).bool()
                 self.logging_helper.update_episode_stats(rewards, dones)
+                if async_training:
+                    back = obs
                 obs = next_obs
 
             # Wait until the replay buffer has collected enough transitions before learning
             if self.rb.ptr >= cfg.learning_starts:
-                self._update(info)
+                if not overlap:
+                    self._update()
                 step = self.global_step
 
                 if step % cfg.logging_interval == 0:

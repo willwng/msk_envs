@@ -40,6 +40,9 @@ class TD3Config:
     learning_starts: int = 10
     """timestep to start learning"""
 
+    async_training: bool = False
+    """Overlap Bolt on a separate CUDA stream with updates from previously collected replay."""
+
     num_updates: int = 8
     """the number of updates to perform per step"""
 
