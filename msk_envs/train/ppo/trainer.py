@@ -1,3 +1,4 @@
+import time
 from typing import TYPE_CHECKING
 
 import torch
@@ -11,6 +12,7 @@ from msk_envs.train.nets.optimizer import make_optimizer
 from msk_envs.train.nets.ppo_networks import PPOActor, PPOCritic
 from msk_envs.train.utils import TensorAverageMeterDict, cpu_state, mark_step
 from .config import PPOConfig
+from .evaluation import evaluation_rng, score_policy
 from .rollout_storage import RolloutStorage
 
 if TYPE_CHECKING:
@@ -43,6 +45,7 @@ class PPOTrainer:
             init_std=cfg.init_std,
             learnable_std=cfg.learnable_std,
             activation=cfg.activation,
+            bf16=cfg.bf16,
             use_layer_norm=cfg.use_layer_norm,
             device=device,
             init_action_bias=self._muscle_action_bias(envs, n_act, cfg.init_action_bias, device),
@@ -51,6 +54,7 @@ class PPOTrainer:
             n_obs=n_obs,
             hidden_dims=cfg.critic_hidden_dims,
             activation=cfg.activation,
+            bf16=cfg.bf16,
             use_layer_norm=cfg.use_layer_norm,
             device=device,
         )
@@ -78,10 +82,14 @@ class PPOTrainer:
             device=device,
         )
 
+        self.use_cuda_graph = (cfg.cuda_graph and device.type == "cuda"
+                               and self.storage.num_steps * self.storage.num_envs % cfg.num_mini_batches == 0)
+        self._reset_update_graph()
         self._compute_losses = self.compute_losses
         if cfg.compile:
-            self._compute_losses = torch.compile(self.compute_losses, mode=cfg.compile_mode,
-                                                 backend=cfg.compile_backend)
+            # Avoid nesting Inductor's reduce-overhead graphs inside the full update graph.
+            mode = "default" if self.use_cuda_graph else cfg.compile_mode
+            self._compute_losses = torch.compile(self.compute_losses, mode=mode, backend=cfg.compile_backend)
         self.global_step = 0
 
     def normalize(self, x, update):
@@ -125,11 +133,53 @@ class PPOTrainer:
             clip_fraction = ((ratio - 1.0).abs() > cfg.clip_param).float().mean()
         return actor_loss, critic_loss, surrogate_loss, value_loss, entropy, kl, clip_fraction
 
-    def update(self, data):
-        actor_loss, critic_loss, surrogate_loss, value_loss, entropy, kl, clip_fraction = self._compute_losses(data)
+    def _reset_update_graph(self):
+        # Loading optimizer state replaces tensors referenced by any existing graph.
+        self._update_graph = self._graph_batch = self._graph_metrics = None
+        self._graph_lr = None
+        self._warmup_steps = 0
 
+    def update(self, data):
+        """Update once. Consume the returned metrics before the next graph replay."""
+        if not self.use_cuda_graph:
+            return self._update(data)
+        if self._graph_lr is None:
+            # Install after checkpoint loading. A tensor LR lets the schedule change between replays.
+            dtype = torch.float64 if self.cfg.optimizer == "muon" else torch.float32
+            self._graph_lr = torch.tensor(self.lr, device=self.device, dtype=dtype)
+            self._capture_stream = torch.cuda.Stream(device=self.device)
+            for optimizer in (self.actor_optimizer, self.critic_optimizer):
+                for group in optimizer.param_groups:
+                    group["lr"] = self._graph_lr
+                    if self.cfg.optimizer == "adamw":
+                        group["capturable"] = True
+        if self._warmup_steps < 3:
+            # Real training minibatches initialize optimizer state and compiler caches exactly once.
+            current = torch.cuda.current_stream(self.device)
+            self._capture_stream.wait_stream(current)
+            with torch.cuda.stream(self._capture_stream):
+                metrics = self._update(data)
+            current.wait_stream(self._capture_stream)
+            self._warmup_steps += 1
+            return metrics
+        if self._update_graph is None:
+            self._graph_batch = {k: torch.empty_like(v) for k, v in data.items()}
+            self._update_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self._update_graph, stream=self._capture_stream):
+                self._graph_metrics = self._update(self._graph_batch)
+        for key, value in data.items():
+            self._graph_batch[key].copy_(value)
+        self._update_graph.replay()
+        return self._graph_metrics
+
+    def _update(self, data):
+        # Each minibatch consumes its own forward/backward graph. Clear the previous
+        # gradients before replay so the graph can reuse the same storage.
+        if self.cfg.compile:
+            mark_step()
         self.actor_optimizer.zero_grad(set_to_none=True)
         self.critic_optimizer.zero_grad(set_to_none=True)
+        actor_loss, critic_loss, surrogate_loss, value_loss, entropy, kl, clip_fraction = self._compute_losses(data)
         (actor_loss + critic_loss).backward()
         max_norm = self.cfg.max_grad_norm if self.cfg.max_grad_norm > 0 else float("inf")
         actor_grad_norm = nn.utils.clip_grad_norm_(self.actor.parameters(), max_norm)
@@ -149,6 +199,9 @@ class PPOTrainer:
 
     def set_learning_rate(self, lr: float) -> None:
         self.lr = lr
+        if self._graph_lr is not None:
+            self._graph_lr.fill_(lr)
+            return
         for optimizer in (self.actor_optimizer, self.critic_optimizer):
             for group in optimizer.param_groups:
                 group["lr"] = lr
@@ -169,21 +222,50 @@ class PPOTrainer:
         biases[:envs.num_muscles] = bias
         return biases
 
-    def evaluate(self) -> tuple[float, float]:
+    def evaluate(self, *, record: bool = False) -> tuple[float, float]:
+        def policy(obs):
+            return self.actor(self.normalize(obs, update=False))
+
+        was_training = self.actor.training
         self.actor.eval()
-        result = evaluate_policy(
-            self.eval_envs, lambda obs: self.actor.act_inference(self.normalize(obs, update=False)),
-            self.paths, self.global_step, self.device)
-        self.actor.train()
-        return result
+        started = time.perf_counter()
+        try:
+            with evaluation_rng(self.device, self.cfg.eval_seed):
+                if record:
+                    return evaluate_policy(self.eval_envs, policy, self.paths, self.global_step, self.device,
+                                           delta_t_log=self.eval_envs.delta_t, analytics=self.cfg.record_analytics)
+                metrics = score_policy(self.eval_envs, policy)
+                for name, value in metrics.items():
+                    self.logging_helper.writer.add_scalar(f"Eval/{name}", value, self.global_step)
+                logger.info(f"PPO evaluation step {self.global_step}: {metrics}")
+                return metrics["return"], metrics["length"]
+        finally:
+            self.actor.train(was_training)
+            name = "record" if record else "score"
+            elapsed = time.perf_counter() - started
+            self.logging_helper.writer.add_scalar(f"Eval/{name}_seconds", elapsed, self.global_step)
+            logger.info(f"PPO {name} step {self.global_step} took {elapsed:.3f}s")
+
+    def _optimizer_state(self, optimizer):
+        # Keep graph-only parameters out of portable checkpoints.
+        state = optimizer.state_dict()
+        for group in state["param_groups"]:
+            group["lr"] = self.lr
+            if "capturable" in group:
+                group["capturable"] = False
+        if self.cfg.optimizer == "muon":
+            for key, values in state["state"].items():
+                if "step" in values:
+                    state["state"][key] = dict(values, step=int(values["step"]))
+        return state
 
     def save(self, path: str) -> None:
         state = {
             "actor_state_dict": module_state(self.actor),
             "critic_state_dict": module_state(self.critic),
             "obs_normalizer_state": module_state(self.obs_normalizer),
-            "actor_optimizer_state_dict": self.actor_optimizer.state_dict(),
-            "critic_optimizer_state_dict": self.critic_optimizer.state_dict(),
+            "actor_optimizer_state_dict": self._optimizer_state(self.actor_optimizer),
+            "critic_optimizer_state_dict": self._optimizer_state(self.critic_optimizer),
         }
         if self.reward_normalizer is not None:
             state["reward_normalizer_state"] = cpu_state(self.reward_normalizer.stats_state_dict())
@@ -195,9 +277,10 @@ class PPOTrainer:
         self.critic.load_state_dict(checkpoint["critic_state_dict"])
         self.obs_normalizer.load_state_dict(checkpoint["obs_normalizer_state"])
         if "actor_optimizer_state_dict" in checkpoint:
+            self._reset_update_graph()
             self.actor_optimizer.load_state_dict(checkpoint["actor_optimizer_state_dict"])
             self.critic_optimizer.load_state_dict(checkpoint["critic_optimizer_state_dict"])
-            self.lr = self.actor_optimizer.param_groups[0]["lr"]
+            self.set_learning_rate(float(self.actor_optimizer.param_groups[0]["lr"]))
         else:  # saved with a single optimizer over the actor and critic
             logger.warning("Checkpoint has no per-network optimizer state; starting the optimizers fresh")
         if self.reward_normalizer is not None:
@@ -216,7 +299,6 @@ class PPOTrainer:
         prev_dones = torch.zeros(envs.num_worlds, device=self.device)
         pbar = tqdm.tqdm(total=cfg.num_learning_iterations, initial=self.global_step)
         while self.global_step < cfg.num_learning_iterations:
-            mark_step()
             if cfg.schedule == "linear":  # decays to min_lr_ratio * learning_rate at the end of training
                 frac = max(0.0, 1.0 - self.global_step / cfg.num_learning_iterations)
                 self.set_learning_rate(cfg.learning_rate * (cfg.min_lr_ratio + (1.0 - cfg.min_lr_ratio) * frac))
@@ -291,9 +373,10 @@ class PPOTrainer:
                 logger.info(f"Saving model at global step {step}")
                 self.save(self.paths.checkpoint(step))
 
-            if step % cfg.eval_freq == 0 and step > 0:
-                logger.info(f"Evaluating at global step {step}")
+            if cfg.eval_freq > 0 and step > 0 and step % cfg.eval_freq == 0:
                 self.evaluate()
+            if cfg.record_freq > 0 and step > 0 and step % cfg.record_freq == 0:
+                self.evaluate(record=True)
 
             self.global_step += 1
             pbar.update(1)

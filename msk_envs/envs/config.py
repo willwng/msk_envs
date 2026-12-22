@@ -179,6 +179,8 @@ class EnvConfigSprinterExp(EnvConfig):
     muscle_v_max: float = 12.0
     armature: float = 1e-3
     integrator_accuracy: float = 0.01
+    # Noisy sprint starts can need sub-10us steps to meet Bolt's adaptive tolerance.
+    integrator_min_step_size: float = 1e-6
 
 
 EnvConfigUnion = Union[

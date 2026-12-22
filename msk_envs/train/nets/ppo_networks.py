@@ -38,6 +38,19 @@ def build_mlp(
     return nn.Sequential(*layers)
 
 
+def _forward_mlp(net: nn.Sequential, obs: torch.Tensor, bf16: bool) -> torch.Tensor:
+    if not bf16 or not obs.is_cuda:
+        return net(obs)
+    # Keep the output head and Gaussian probability calculations in FP32.
+    x = obs
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        for i, layer in enumerate(net):
+            if i == len(net) - 1:
+                break
+            x = layer(x)
+    return net[-1](x.float())
+
+
 class PPOActor(nn.Module):
     """ Gaussian policy with a state-independent log std (actions are not squashed) """
 
@@ -52,8 +65,10 @@ class PPOActor(nn.Module):
             use_layer_norm: bool = True,
             device: torch.device = None,
             init_action_bias: float | torch.Tensor = 0.0,
+            bf16: bool = False,
     ):
         super().__init__()
+        self.bf16 = bf16
         self.actor = build_mlp(n_obs, hidden_dims, n_act, activation, use_layer_norm, output_gain=0.01, device=device)
         # Initial mean action, one value or one per action (e.g. -0.8 starts muscles near rest: excitation
         # (a + 1) / 2 = 0.1)
@@ -67,10 +82,10 @@ class PPOActor(nn.Module):
 
     def forward(self, obs: torch.Tensor) -> torch.Tensor:
         """ Deterministic action (distribution mean) """
-        return self.actor(obs)
+        return _forward_mlp(self.actor, obs, self.bf16)
 
     def distribution(self, obs: torch.Tensor) -> Normal:
-        mean = self.actor(obs)
+        mean = self(obs)
         return Normal(mean, self.log_std.exp().expand_as(mean), validate_args=not mean.is_cuda)
 
     @torch.no_grad()
@@ -100,9 +115,11 @@ class PPOCritic(nn.Module):
             activation: str = "SiLU",
             use_layer_norm: bool = True,
             device: torch.device = None,
+            bf16: bool = False,
     ):
         super().__init__()
+        self.bf16 = bf16
         self.critic = build_mlp(n_obs, hidden_dims, 1, activation, use_layer_norm, output_gain=0.01, device=device)
 
     def forward(self, obs: torch.Tensor) -> torch.Tensor:
-        return self.critic(obs).squeeze(-1)
+        return _forward_mlp(self.critic, obs, self.bf16).squeeze(-1)

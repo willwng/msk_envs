@@ -11,6 +11,7 @@ import argparse
 import sys
 
 import torch
+import warp as wp
 from tqdm import tqdm
 
 from msk_envs.envs import make_env
@@ -40,6 +41,7 @@ def main():
 
     has_cuda = torch.cuda.is_available()
     device = torch.device("cuda" if has_cuda else "cpu")
+    wp.set_device(str(device))
     envs = make_env(num_envs=1, env_config=env_config, requires_visuals=True, cuda_graph=has_cuda, device=device)
 
     if cli.checkpoint:
@@ -49,13 +51,14 @@ def main():
 
     sim = LoggedSim(envs, device, delta_t_log=1.0 / cli.fps)
     obs = sim.reset()
-    for _ in tqdm(range(int(envs.max_episode_duration / envs.delta_t))):
+    for _ in tqdm(range(sim.max_env_steps)):
         with torch.no_grad():
             actions = policy(obs)
         finished, obs = sim.step(actions)
         if finished.all():
             break
     print("Mean rewards: ", sim.get_rewards_mean())
+    print("Mean episode length: ", sim.get_episode_length_mean())
 
     sim.save_animation(cli.out_dir, "animation", use_gzip=True)
     sim.save_frame_data(cli.out_dir, "frame_data", use_gzip=True)

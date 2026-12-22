@@ -94,14 +94,16 @@ def evaluate_policy(
         paths: RunPaths,
         global_step: int,
         device: torch.device,
+        *,
+        delta_t_log: float = 0.01,
+        analytics: bool = True,
 ) -> tuple[float, float]:
     """
-    Run one recorded episode with [policy] (observations -> actions), save its animation, frame data and analytics,
-    and return the mean return and episode length
+    Record one episode and return its mean return and length. Optionally save frame data and analytics.
     """
     from msk_envs.recording import LoggedSim
 
-    sim = LoggedSim(eval_envs, device=device)
+    sim = LoggedSim(eval_envs, device=device, delta_t_log=delta_t_log)
     eval_obs = sim.reset()
     for _ in range(sim.max_env_steps):
         eval_actions = policy(eval_obs)
@@ -112,8 +114,9 @@ def evaluate_policy(
     episode_length_mean = sim.get_episode_length_mean()
 
     sim.save_animation(paths.traj_out_folder, str(global_step), use_gzip=True)
-    sim.save_frame_data(paths.analytics_out_folder, f"frame_data_{global_step}", use_gzip=True)
-    sim.save_analytics(paths.analytics_out_folder, f"analytics_{global_step}")
+    if analytics:
+        sim.save_frame_data(paths.analytics_out_folder, f"frame_data_{global_step}", use_gzip=True)
+        sim.save_analytics(paths.analytics_out_folder, f"analytics_{global_step}")
 
     eval_avg_return, eval_avg_length = rewards_mean.item(), episode_length_mean.item()
     logger.info(f"Eval Average Return: {eval_avg_return}, Eval Average Length: {eval_avg_length}")

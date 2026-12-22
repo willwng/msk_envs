@@ -5,7 +5,6 @@ import math
 import os
 
 import bolt
-import numpy as np
 import torch
 import warp as wp
 
@@ -23,6 +22,10 @@ class LoggedSim:
     (until that world's episode ends), along with the reward breakdown of each policy step.
     """
 
+    TIME_EPS = 1e-6
+    """ s: logging times this close to the current sim time count as reached (adaptive integrators), so no near-zero
+    integration step is taken """
+
     def __init__(
             self,
             envs: MSKEnv,
@@ -30,6 +33,8 @@ class LoggedSim:
             delta_t_log: float = 0.01,  # default record at 100Hz
     ):
         self.envs = envs
+        if not math.isfinite(delta_t_log) or delta_t_log <= self.TIME_EPS:
+            raise ValueError("Recording interval must be finite and greater than TIME_EPS")
         self.delta_t_log = delta_t_log
         n_worlds = envs.num_worlds
 
@@ -63,9 +68,6 @@ class LoggedSim:
 
         # Muscle polylines and wrapping surfaces for the viewers
         self.path_sampler = MusclePathSampler(self.envs)
-
-        max_episode_duration = self.envs.max_episode_duration
-        self.log_times = torch.arange(0, max_episode_duration + self.delta_t_log, self.delta_t_log, device=device)
 
         # Functions needed for analytics
         self.analytics_fn = [
@@ -141,69 +143,58 @@ class LoggedSim:
                 fn(self.envs.m, self.envs.d)
         wp.synchronize()
 
-    def check_post_step_log(self):
-        """ Check if we need to log, if so, run post and add to log """
-        if (self.curr_sim_step % self.num_sim_steps_per_log) == 0:
+    def perform_step(self, dt: float, nstep: int, log: bool):
+        # A captured training rollout always advances a whole control interval.
+        # Recording can require shorter intervals to hit frame boundaries.
+        if dt == self.envs.delta_t_sim and nstep == self.envs.sim_steps_per_env_step:
+            self.envs.launch_sim_step(synchronize=False)
+        else:
+            bolt.rollout(self.envs.m, self.envs.d, dt=dt, nstep=nstep)
+        if self.is_adaptive:
+            bolt.check_integration(self.envs.d)
+        if log:
             self.perform_post()
             self.add_to_log()
-        self.curr_sim_step += 1
-
-    def perform_step(self, dt_step: float, force_no_log: bool = False):
-        bolt.increment_next_time(self.envs.m, self.envs.d, dt_step)
-        if self.envs.cuda_graph:
-            wp.capture_launch(self.envs.step_graph)
-        else:
-            bolt.step(self.envs.m, self.envs.d)
-
-        if not force_no_log:
-            self.check_post_step_log()
 
     def step(self, actions: torch.Tensor):
         if self.finished.all():
-            return True, None
+            return self.finished, None
 
-        # We're overriding typical env step to allow for logging
-
-        # Start with the pre-step
         self.envs.pre_sim_step(actions)
-
-        # We need to report at the correct logging event times
-        #  For fixed time-stepping, we assume [delta_t_sim] is small and just check after every sim step
-        #  For adaptive time-stepping, we integrate to all logging events within this env step
-        if not self.is_adaptive:  # fixed time-stepping
-            for _ in range(self.envs.sim_steps_per_env_step):
-                self.perform_step(self.envs.delta_t_sim)
-            self.perform_post()
-        else:  # adaptive time-stepping
-            # we should only look at worlds that aren't finished, they should all be at the same time
-            idx_not_finished = torch.where(self.finished == 0)[0][0].item()
-            # find all logging events in (curr_time, curr_time + delta_t)
-            delta_t = self.envs.delta_t
-            curr_time = self.envs.time[idx_not_finished].item()
-            end_time = curr_time + delta_t
-
-            # Determine which logging times are in (curr_time, end_time]
-            logging_times = self.log_times
-            times_in_interval = (logging_times > curr_time) & (logging_times <= end_time)
-            logging_times_in_interval = logging_times[times_in_interval]
-            # integrate to each logging time
-            for i in range(len(logging_times_in_interval)):
-                curr_time = self.envs.time[idx_not_finished].item()
-                delta_t = logging_times_in_interval[i] - curr_time
-                self.perform_step(float(delta_t))
-            # check if we need to add an extra step to reach end_time, don't log
-            if len(logging_times_in_interval) == 0 or not np.isclose(logging_times_in_interval[-1].item(), end_time):
-                curr_time = self.envs.time[idx_not_finished].item()
-                dt_step = end_time - curr_time
-                self.perform_step(float(dt_step), force_no_log=True)
-
-            self.perform_post()
+        if self.is_adaptive:
+            # All active worlds start at zero. Use integer frame and control indices
+            # to avoid device clock reads and tiny steps at coincident boundaries.
+            start = control_start = self.curr_policy_step * self.envs.delta_t
+            end = (self.curr_policy_step + 1) * self.envs.delta_t
+            target = (self.curr_sim_step + 1) * self.delta_t_log
+            while target <= end + self.TIME_EPS:
+                if abs(target - end) <= self.TIME_EPS:
+                    target = end
+                dt = self.envs.delta_t if target == end and start == control_start else target - start
+                self.perform_step(dt, 1, log=True)
+                self.curr_sim_step += 1
+                start = target
+                target = (self.curr_sim_step + 1) * self.delta_t_log
+            if start < end:
+                dt = self.envs.delta_t if start == control_start else end - start
+                self.perform_step(dt, 1, log=False)
+                self.perform_post()
+        else:
+            remaining = self.envs.sim_steps_per_env_step
+            while remaining:
+                until_frame = self.num_sim_steps_per_log - self.curr_sim_step % self.num_sim_steps_per_log
+                count = min(remaining, until_frame)
+                self.perform_step(self.envs.delta_t_sim, count, log=count == until_frame)
+                self.curr_sim_step += count
+                remaining -= count
+            if self.curr_sim_step % self.num_sim_steps_per_log:
+                self.perform_post()
 
         # Now the policy step is done
         obs, rew, terminated, truncated, info = self.envs.rl_step()
         done = (terminated + truncated).bool()
+        self.add_to_rl_log()  # Include the terminal transition.
         self.finished = self.finished | done
-        self.add_to_rl_log()
         return self.finished, obs
 
     def reset(self):

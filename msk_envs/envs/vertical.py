@@ -51,7 +51,7 @@ class VerticalEnv(MSKEnv):
 
     def _get_obs(self) -> torch.Tensor:
         obs = torch.cat([
-            self.time.view(self.num_worlds, 1),
+            self.time.float().view(self.num_worlds, 1),
             self.muscle_activations,
             self.muscle_norm_fiber_lengths,
             self.actuator_activations,

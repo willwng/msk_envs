@@ -101,7 +101,7 @@ class MSKEnv:
             requires_visuals=requires_visuals,
             muscle_fn_path=(resolve_model_path(env_config.muscle_function_path)
                             if env_config.use_function_based_path else None),
-            fused=env_config.fused_CUDA,
+            fused=env_config.fused_CUDA and self.device.type == "cuda",
         )
         # How to load the model again with geometry muscle paths, for drawing them (see recording/muscle_paths.py)
         self.geometry_model_spec = {
@@ -201,7 +201,8 @@ class MSKEnv:
 
         # --- Data properties. The following are all references into the simulator's state
         # [num_envs]
-        self.time = bolt.time(self.d)
+        self.time = bolt.time(self.d)  # Writable float64 simulator clock
+        self.integration_failed = wp.to_torch(self.d.integration_failed)
         # [num_envs, num_muscles]
         self.muscle_activations = bolt.muscle_activations(self.d)
         self.muscle_excitations = bolt.muscle_excitations(self.d)
@@ -267,18 +268,18 @@ class MSKEnv:
 
     def _setup_cuda_graphs(self):
         """ Build CUDA graphs for relevant bolt functions """
-        self.step_graph = self.build_graph(bolt.step)
+        self.step_graph = self.build_graph(
+            lambda m, d: bolt.rollout(m, d, dt=self.delta_t_sim, nstep=self.sim_steps_per_env_step)
+        )
         self.fk_graph = self.build_graph(bolt.fk)
         self.reset_graph = self.build_graph(bolt.reset)
 
     def launch_sim_step(self, *, synchronize: bool = True) -> None:
         """Advance to the next control time. Async callers must wait before reading simulator state."""
-        for _ in range(self.sim_steps_per_env_step):
-            bolt.increment_next_time(self.m, self.d, self.delta_t_sim)
-            if self.cuda_graph:
-                wp.capture_launch(self.step_graph)
-            else:
-                bolt.step(self.m, self.d)
+        if self.cuda_graph:
+            wp.capture_launch(self.step_graph)
+        else:
+            bolt.rollout(self.m, self.d, dt=self.delta_t_sim, nstep=self.sim_steps_per_env_step)
         if synchronize:
             wp.synchronize()
 
@@ -392,7 +393,7 @@ class MSKEnv:
         return total_rewards.detach()
 
     def _get_truncated(self):
-        truncated = (self.time >= self.max_episode_duration).float()
+        truncated = (self.time.float() >= self.max_episode_duration).float()
         return truncated.detach()
 
     # --- Reset and step ---
@@ -456,6 +457,9 @@ class MSKEnv:
         final_obs = self._get_obs()
         rew = self.get_rewards()
         terminated = self._get_terminated()
+        if self.is_adaptive:
+            # A failed world stopped short of the target. Reset it without bootstrapping.
+            terminated = terminated.masked_fill(self.integration_failed, 1.0)
         truncated = self._get_truncated()
         done = torch.clamp(terminated + truncated, 0.0, 1.0).unsqueeze(-1)
 

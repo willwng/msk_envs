@@ -81,6 +81,7 @@ def _build_actor(algo: str, actor_state: dict, args: dict) -> nn.Module:
         n_act=actor_state["log_std"].shape[0],
         hidden_dims=list(args["actor_hidden_dims"]),
         init_std=args["init_std"],
+        bf16=args.get("bf16", False),
         learnable_std=args["learnable_std"],
         activation=args["activation"],
         use_layer_norm=args["use_layer_norm"],

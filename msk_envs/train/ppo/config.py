@@ -85,10 +85,10 @@ class PPOConfig:
     """coefficient of the value loss (which is 0.5 * squared error)"""
 
     # ------------------------------------------------------------- networks
-    actor_hidden_dims: list[int] = field(default_factory=lambda: [1024] * 16)
+    actor_hidden_dims: list[int] = field(default_factory=lambda: [1024] * 4)
     """hidden layer sizes of the actor MLP"""
 
-    critic_hidden_dims: list[int] = field(default_factory=lambda: [1024] * 16)
+    critic_hidden_dims: list[int] = field(default_factory=lambda: [1024] * 4)
     """hidden layer sizes of the critic MLP"""
 
     activation: str = "SiLU"
@@ -96,6 +96,9 @@ class PPOConfig:
 
     use_layer_norm: bool = True
     """whether to apply LayerNorm after each hidden linear layer"""
+
+    bf16: bool = False
+    """Use BF16 autocast for hidden layers on CUDA. Keep output heads, losses and parameters in FP32."""
 
     init_std: float = 1.0
     """initial standard deviation of the action noise"""
@@ -127,9 +130,12 @@ class PPOConfig:
     """on time-limit truncation, add gamma * V(final_obs) to the reward instead of treating it as terminal"""
 
     # ------------------------------------------------------------ misc/train
+    cuda_graph: bool = True
+    """Capture a full fixed-size CUDA minibatch update, including gradient clipping and optimizers."""
     compile: bool = True
     """whether to torch.compile the loss computation"""
-    compile_mode: str | None = None
+    compile_mode: str | None = "reduce-overhead"
+    """Loss compilation mode when full update capture is disabled."""
     compile_backend: str = "inductor"
 
     save_interval: int = 100
@@ -140,6 +146,13 @@ class PPOConfig:
 
     checkpoint_path: str = ""
 
-    """ Evaluation """
+    # -------------------------------------------------------------- evaluation
     num_eval_envs: int = 1
     eval_freq: int = 100
+    """Score deterministic episodes every N iterations. Zero disables scoring."""
+    eval_seed: int = 997
+    """Fixed evaluation seed, independent of training."""
+    record_freq: int = 1000
+    """Save dashboard animations at the control rate every N iterations. Zero disables recording."""
+    record_analytics: bool = False
+    """Also export frame data and analytics PDFs on recording iterations."""

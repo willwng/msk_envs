@@ -32,7 +32,7 @@ def make_optimizer(
                      nesterov=muon_nesterov, ns_steps=muon_ns_steps, adjust_lr_fn=muon_adjust_lr_fn)
 
 
-def _adjust_lr(lr: float, adjust_lr_fn: str | None, shape: torch.Size) -> float:
+def _adjust_lr(lr: float | torch.Tensor, adjust_lr_fn: str | None, shape: torch.Size) -> float | torch.Tensor:
     """ Muon's per-shape learning rate (as torch.optim.Muon) """
     rows, cols = shape[:2]
     if adjust_lr_fn is None or adjust_lr_fn == "original":
@@ -96,7 +96,7 @@ class MuonAdamW(optim.Optimizer):
             if group["use_muon"] and any(p.ndim != 2 for p in group["params"]):
                 raise ValueError("Muon parameter groups may only contain 2D parameters")
 
-    @torch.compiler.disable  # runs eagerly when called from compiled code (the AdamW step count is a Python int)
+    @torch.compiler.disable
     @torch.no_grad()
     def step(self, closure=None):
         loss = None
@@ -133,8 +133,13 @@ class MuonAdamW(optim.Optimizer):
         for shape, idx in by_shape.items():
             ortho = _batched_newton_schulz(torch.stack([updates[i] for i in idx]), group["ns_coefficients"],
                                            group["ns_steps"], group["ns_eps"])
-            torch._foreach_add_([params[i] for i in idx], list(ortho.unbind(0)),
-                                alpha=-_adjust_lr(lr, group["adjust_lr_fn"], shape))
+            scale = -_adjust_lr(lr, group["adjust_lr_fn"], shape)
+            weights = [params[i] for i in idx]
+            if isinstance(lr, torch.Tensor):
+                # foreach alpha is a host scalar and would freeze the schedule during capture.
+                torch._foreach_add_(weights, list((ortho.float() * scale).unbind(0)))
+            else:
+                torch._foreach_add_(weights, list(ortho.unbind(0)), alpha=scale)
 
     def _adamw_step(self, group: dict, params: list[torch.Tensor]) -> None:
         grads = [p.grad for p in params]
@@ -145,6 +150,12 @@ class MuonAdamW(optim.Optimizer):
                 state["step"] = 0
                 state["exp_avg"] = torch.zeros_like(p, memory_format=torch.preserve_format)
                 state["exp_avg_sq"] = torch.zeros_like(p, memory_format=torch.preserve_format)
+            if isinstance(group["lr"], torch.Tensor):
+                # Keep bias correction live on every replay, including after loading an old checkpoint.
+                if not isinstance(state["step"], torch.Tensor) or state["step"].device != p.device:
+                    state["step"] = torch.as_tensor(state["step"], device=p.device, dtype=torch.float64)
+            elif isinstance(state["step"], torch.Tensor):
+                state["step"] = int(state["step"].item())
             state["step"] += 1
             exp_avgs.append(state["exp_avg"])
             exp_avg_sqs.append(state["exp_avg_sq"])
@@ -160,6 +171,11 @@ class MuonAdamW(optim.Optimizer):
         bias_correction1 = 1 - beta1 ** step
         bias_correction2 = 1 - beta2 ** step
         denom = torch._foreach_sqrt(exp_avg_sqs)
-        torch._foreach_div_(denom, math.sqrt(bias_correction2))
+        correction = bias_correction2.sqrt() if isinstance(step, torch.Tensor) else math.sqrt(bias_correction2)
+        torch._foreach_div_(denom, correction)
         torch._foreach_add_(denom, eps)
-        torch._foreach_addcdiv_(params, exp_avgs, denom, value=-lr / bias_correction1)
+        if isinstance(step, torch.Tensor):
+            scaled = torch._foreach_mul(exp_avgs, -lr / bias_correction1)
+            torch._foreach_addcdiv_(params, scaled, denom)
+        else:
+            torch._foreach_addcdiv_(params, exp_avgs, denom, value=-lr / bias_correction1)
