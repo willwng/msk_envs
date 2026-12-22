@@ -1,6 +1,6 @@
 """ Training loop shared by the off-policy algorithms (TD3, SAC, QFlex) """
 from contextlib import contextmanager
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 import torch
 import torch.nn as nn
@@ -9,10 +9,12 @@ import warp as wp
 from loguru import logger
 from torch.amp import autocast
 
-from msk_envs.envs.base import MSKEnv
 from msk_envs.train.common import RunPaths, evaluate_policy, make_logging_helper, raw_reward_means
 from msk_envs.train.nets.buffer import SimpleReplayBuffer, collect_experience, sample_and_prepare_batches
 from msk_envs.train.utils import TensorAverageMeterDict, mark_step
+
+if TYPE_CHECKING:
+    from msk_envs.envs.base import MSKEnv
 
 
 class OffPolicyTrainer:
@@ -30,7 +32,7 @@ class OffPolicyTrainer:
     include_final_step: bool = False
     """ Whether to also run step num_learning_iterations (so the last log/checkpoint lands exactly on it) """
 
-    def __init__(self, cfg, envs: MSKEnv, eval_envs: MSKEnv, paths: RunPaths, device: torch.device):
+    def __init__(self, cfg, envs: "MSKEnv", eval_envs: "MSKEnv", paths: RunPaths, device: torch.device):
         self.cfg = cfg
         self.envs = envs
         self.eval_envs = eval_envs
@@ -50,6 +52,9 @@ class OffPolicyTrainer:
         self.action_low, self.action_high = envs.action_range
         self.obs_normalizer: nn.Module = nn.Identity()
         self.global_step = 0
+        self.critic_updates = 0
+        if cfg.policy_frequency < 1:
+            raise ValueError("policy_frequency must be positive")
         self.actor_metrics = {}
         """ Metrics of the latest actor update, logged on every update until the next one """
 
@@ -70,7 +75,9 @@ class OffPolicyTrainer:
             yield
 
     @torch._dynamo.disable
-    def normalize_obs(self, obs: torch.Tensor) -> torch.Tensor:
+    def normalize_obs(self, obs: torch.Tensor, update=True) -> torch.Tensor:
+        if not isinstance(self.obs_normalizer, nn.Identity):
+            return self.obs_normalizer(obs, update=update)
         return self.obs_normalizer(obs)
 
     # --- Hooks ---
@@ -117,16 +124,18 @@ class OffPolicyTrainer:
         with self.logging_helper.record_learn_time():
             # Sample once, normalize once, split into updates
             prepared_batches = sample_and_prepare_batches(
-                rb=self.rb, obs_normalizer=self.normalize_obs,
+                rb=self.rb, obs_normalizer=lambda obs: self.normalize_obs(obs, update=False),
                 num_updates=cfg.num_updates, target_batch_size=batch_size
             )
-            for i, data in enumerate(prepared_batches):
+            for data in prepared_batches:
                 critic_metrics = self.update_critic(data)
-                if cfg.num_updates > 1:
-                    if i % cfg.policy_frequency == 1:
-                        self.actor_metrics = self.update_actor(data)
-                elif self.global_step % cfg.policy_frequency == 0:
-                    self.actor_metrics = self.update_actor(data)
+                self.critic_updates += 1
+                if self.critic_updates % cfg.policy_frequency == 0:
+                    # Delayed updates reuse these outputs across CUDA graph replays.
+                    self.actor_metrics = {
+                        key: value.detach().clone() if isinstance(value, torch.Tensor) else value
+                        for key, value in self.update_actor(data).items()
+                    }
 
                 self.training_metrics.add({**critic_metrics, **self.actor_metrics, **self.update_metrics()})
                 self.after_update()

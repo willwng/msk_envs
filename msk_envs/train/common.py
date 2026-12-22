@@ -1,6 +1,6 @@
 """ Building blocks shared by the training algorithms """
 import os
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 import torch
 import torch.nn as nn
@@ -8,9 +8,10 @@ import wandb
 from loguru import logger
 from torch.utils.tensorboard import SummaryWriter
 
-from msk_envs.envs.base import MSKEnv
-from msk_envs.recording import LoggedSim
 from msk_envs.train.utils import LoggingHelper, cpu_state
+
+if TYPE_CHECKING:
+    from msk_envs.envs.base import MSKEnv
 
 torch.set_float32_matmul_precision("high")
 
@@ -88,7 +89,7 @@ def raw_reward_means(info: dict) -> dict:
 @torch.no_grad()
 @torch.compiler.disable
 def evaluate_policy(
-        eval_envs: MSKEnv,
+        eval_envs: "MSKEnv",
         policy: Callable[[torch.Tensor], torch.Tensor],
         paths: RunPaths,
         global_step: int,
@@ -98,6 +99,8 @@ def evaluate_policy(
     Run one recorded episode with [policy] (observations -> actions), save its animation, frame data and analytics,
     and return the mean return and episode length
     """
+    from msk_envs.recording import LoggedSim
+
     sim = LoggedSim(eval_envs, device=device)
     eval_obs = sim.reset()
     for _ in range(sim.max_env_steps):

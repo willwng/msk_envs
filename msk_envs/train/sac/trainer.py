@@ -84,8 +84,8 @@ class SACTrainer(OffPolicyTrainer):
         self._update_critic = self._critic_step
         self._update_actor = self._actor_step
         if cfg.compile:
-            self._update_critic = torch.compile(self._update_critic)
-            self._update_actor = torch.compile(self._update_actor)
+            self._update_critic = torch.compile(self._update_critic, mode=cfg.compile_mode)
+            self._update_actor = torch.compile(self._update_actor, mode=cfg.compile_mode)
             self._explore = torch.compile(self._explore)
 
         self.actor_metrics = {
@@ -158,11 +158,10 @@ class SACTrainer(OffPolicyTrainer):
     def _actor_step(self, data):
         with self.amp():
             observations = data["observations"]
-            actions, log_probs = self.actor.get_actions_and_log_probs(observations)
+            actions, log_probs, std = self.actor.sample_with_std(observations)
             # For logging only
             with torch.no_grad():
-                _, _, log_std = self.actor(observations)
-                action_std = log_std.exp().mean()
+                action_std = std.mean()
                 policy_entropy = -log_probs.mean()
 
             q_outputs = self.qnet(observations, actions)
@@ -172,7 +171,7 @@ class SACTrainer(OffPolicyTrainer):
             actor_loss = (self.log_alpha.exp().detach() * log_probs - qf_value).mean()
 
         self.actor_optimizer.zero_grad(set_to_none=True)
-        self.scaler.scale(actor_loss).backward()
+        self.scaler.scale(actor_loss).backward(inputs=tuple(self.actor.parameters()))
         self.scaler.unscale_(self.actor_optimizer)
         actor_grad_norm = clip_grad_norm(self.actor.parameters(), self.cfg.max_grad_norm, self.device)
         self.scaler.step(self.actor_optimizer)
@@ -198,6 +197,7 @@ class SACTrainer(OffPolicyTrainer):
 
     def save(self, path):
         state = {
+            "critic_updates": self.critic_updates,
             "actor_state_dict": module_state(self.actor),
             "qnet_state_dict": module_state(self.qnet),
             "qnet_target_state_dict": module_state(self.qnet_target),
@@ -213,6 +213,7 @@ class SACTrainer(OffPolicyTrainer):
 
     def load_checkpoint(self, path):
         checkpoint = torch.load(path, map_location=self.device, weights_only=False)
+        self.critic_updates = checkpoint.get("critic_updates", 0)
         self.actor.load_state_dict(checkpoint["actor_state_dict"])
         self.qnet.load_state_dict(checkpoint["qnet_state_dict"])
         self.obs_normalizer.load_state_dict(checkpoint["obs_normalizer_state"])

@@ -177,14 +177,14 @@ class TD3Trainer(OffPolicyTrainer):
             actor_loss = -q_value.mean()
 
         self.actor_optimizer.zero_grad(set_to_none=True)
-        self.scaler.scale(actor_loss).backward()
+        self.scaler.scale(actor_loss).backward(inputs=tuple(self.actor.parameters()))
         self.scaler.unscale_(self.actor_optimizer)
         actor_grad_norm = clip_grad_norm(self.actor.parameters(), self.cfg.max_grad_norm, self.device)
         self.scaler.step(self.actor_optimizer)
         self.scaler.update()
         return {
-            "actor_loss": actor_loss.detach().item(),
-            "actor_grad_norm": actor_grad_norm.detach().item(),
+            "actor_loss": actor_loss.detach(),
+            "actor_grad_norm": actor_grad_norm.detach(),
         }
 
     def update_critic(self, data):
@@ -202,6 +202,7 @@ class TD3Trainer(OffPolicyTrainer):
 
     def save(self, path):
         state = {
+            "critic_updates": self.critic_updates,
             "actor_state_dict": module_state(self.actor),
             "qnet_state_dict": module_state(self.qnet),
             "qnet_target_state_dict": module_state(self.qnet_target),
@@ -219,6 +220,7 @@ class TD3Trainer(OffPolicyTrainer):
 
     def load_checkpoint(self, path):
         checkpoint = torch.load(path, map_location=self.device, weights_only=False)
+        self.critic_updates = checkpoint.get("critic_updates", 0)
         self.actor.load_state_dict(checkpoint["actor_state_dict"])
         self.obs_normalizer.load_state_dict(checkpoint["obs_normalizer_state"])
         self.qnet.load_state_dict(checkpoint["qnet_state_dict"])

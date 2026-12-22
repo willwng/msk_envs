@@ -78,6 +78,8 @@ class SACConfig:
 
     compile: bool = True
     """whether to use torch.compile."""
+    compile_mode: str = "reduce-overhead"
+    """Use CUDA graphs where supported. Set to default for lower memory usage."""
 
     obs_normalization: bool = True
     """whether to enable observation normalization"""

@@ -88,9 +88,13 @@ class GaussianPolicy(nn.Module):
         return action, mean, log_std
 
     def get_actions_and_log_probs(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        actions, log_probs, _ = self.sample_with_std(obs)
+        return actions, log_probs
+
+    def sample_with_std(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         _, mean, log_std = self(obs)
         std = log_std.exp()
-        dist = torch.distributions.Normal(mean, std)
+        dist = torch.distributions.Normal(mean, std, validate_args=not mean.is_cuda)
         raw_action = dist.rsample()
 
         if self.use_tanh:
@@ -111,7 +115,7 @@ class GaussianPolicy(nn.Module):
             log_prob = dist.log_prob(raw_action)
 
         log_prob = log_prob.sum(1)
-        return action, log_prob
+        return action, log_prob, std
 
     @torch.no_grad()
     def explore(
@@ -125,7 +129,7 @@ class GaussianPolicy(nn.Module):
             return mean
 
         std = log_std.exp()
-        dist = torch.distributions.Normal(mean, std)
+        dist = torch.distributions.Normal(mean, std, validate_args=not mean.is_cuda)
         raw_action = dist.rsample()
 
         if self.use_tanh:

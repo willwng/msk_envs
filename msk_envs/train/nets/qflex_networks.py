@@ -64,7 +64,7 @@ class ReferencePolicy(nn.Module):
     def get_actions_and_log_probs(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         _, mean, log_std = self(obs)
         std = log_std.exp()
-        dist = torch.distributions.Normal(mean, std)
+        dist = torch.distributions.Normal(mean, std, validate_args=not mean.is_cuda)
         raw_action = dist.rsample()
         # Apply tanh to get bounded actions in [-1, 1]
         tanh_action = torch.tanh(raw_action)
@@ -83,7 +83,7 @@ class ReferencePolicy(nn.Module):
     def explore(self, obs: torch.Tensor, ) -> torch.Tensor:
         _, mean, log_std = self(obs)
         std = log_std.exp()
-        dist = torch.distributions.Normal(mean, std)
+        dist = torch.distributions.Normal(mean, std, validate_args=not mean.is_cuda)
         raw_action = dist.rsample()
         tanh_action = torch.tanh(raw_action)
         action = tanh_action * self.action_scale + self.action_bias

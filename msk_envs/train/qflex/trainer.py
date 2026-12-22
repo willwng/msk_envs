@@ -61,13 +61,14 @@ class QFlexTrainer(OffPolicyTrainer):
 
         def network_optimizer(module):
             return make_optimizer(module, lr=cfg.learning_rate, betas=cfg.betas, weight_decay=cfg.weight_decay,
-                                  optimizer=cfg.optimizer, fused=False)
+                                  optimizer=cfg.optimizer, fused=device.type == "cuda")
 
         self.q_optimizer = network_optimizer(self.critic)
         self.ref_optimizer = network_optimizer(self.reference)
         self.vel_optimizer = network_optimizer(self.velocity_field)
         # no decay of the entropy temperature
-        self.alpha_optimizer = optim.AdamW([self.log_alpha], lr=cfg.learning_rate, betas=cfg.betas, weight_decay=0.0)
+        self.alpha_optimizer = optim.AdamW([self.log_alpha], lr=cfg.learning_rate, betas=cfg.betas, weight_decay=0.0,
+                                           fused=device.type == "cuda")
 
         if cfg.obs_normalization:
             self.obs_normalizer = EmpiricalNormalization(shape=n_obs, device=device)
@@ -123,10 +124,10 @@ class QFlexTrainer(OffPolicyTrainer):
         self.q_optimizer.step()
 
         return {
-            "q_loss": q_loss.detach().item(),
-            "q_min": qf_next_value.min().detach().item(),
-            "q_max": qf_next_value.max().detach().item(),
-            "alpha": alpha.detach().item(),
+            "q_loss": q_loss.detach(),
+            "q_min": qf_next_value.min().detach(),
+            "q_max": qf_next_value.max().detach(),
+            "alpha": alpha.detach(),
         }
 
     def _reference_step(self, data):
@@ -139,7 +140,7 @@ class QFlexTrainer(OffPolicyTrainer):
         ref_loss = (alpha.detach() * log_probs - q_value).mean()
 
         self.ref_optimizer.zero_grad(set_to_none=True)
-        ref_loss.backward()
+        ref_loss.backward(inputs=tuple(self.reference.parameters()))
         self.ref_optimizer.step()
 
         alpha_loss = -(self.log_alpha.exp() * (log_probs + self.target_entropy).detach()).mean()
@@ -147,9 +148,9 @@ class QFlexTrainer(OffPolicyTrainer):
         alpha_loss.backward()
         self.alpha_optimizer.step()
         return {
-            "reference_loss": ref_loss.detach().item(),
-            "reference_entropy": -log_probs.mean().detach().item(),
-            "alpha_loss": alpha_loss.detach().item(),
+            "reference_loss": ref_loss.detach(),
+            "reference_entropy": -log_probs.mean().detach(),
+            "alpha_loss": alpha_loss.detach(),
         }
 
     def _velocity_step(self, data):
@@ -190,11 +191,11 @@ class QFlexTrainer(OffPolicyTrainer):
         q_init = self.critic.q_value(next_obs, action_init).detach()
         q_flow = self.critic.q_value(next_obs, action_flow_update).detach()
         return {
-            "velocity_loss": vel_loss.detach().item(),
-            "q_init": q_init.mean().detach().item(),
-            "q_flow_update": q_flow.mean().detach().item(),
-            "q_flow_diff": (q_flow - q_init).mean().detach().item(),
-            "target_velocity_norm": target_velocity.norm(dim=1).mean().detach().item(),
+            "velocity_loss": vel_loss.detach(),
+            "q_init": q_init.mean().detach(),
+            "q_flow_update": q_flow.mean().detach(),
+            "q_flow_diff": (q_flow - q_init).mean().detach(),
+            "target_velocity_norm": target_velocity.norm(dim=1).mean().detach(),
         }
 
     def update_critic(self, data):

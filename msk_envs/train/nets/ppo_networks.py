@@ -71,7 +71,7 @@ class PPOActor(nn.Module):
 
     def distribution(self, obs: torch.Tensor) -> Normal:
         mean = self.actor(obs)
-        return Normal(mean, self.log_std.exp().expand_as(mean))
+        return Normal(mean, self.log_std.exp().expand_as(mean), validate_args=not mean.is_cuda)
 
     @torch.no_grad()
     def act(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:

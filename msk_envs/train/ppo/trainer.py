@@ -1,9 +1,10 @@
+from typing import TYPE_CHECKING
+
 import torch
 import torch.nn as nn
 import tqdm
 from loguru import logger
 
-from msk_envs.envs.base import MSKEnv
 from msk_envs.train.common import RunPaths, evaluate_policy, make_logging_helper, module_state, save_checkpoint
 from msk_envs.train.nets.normalizers import EmpiricalNormalization, RewardNormalizer
 from msk_envs.train.nets.optimizer import make_optimizer
@@ -12,10 +13,13 @@ from msk_envs.train.utils import TensorAverageMeterDict, cpu_state, mark_step
 from .config import PPOConfig
 from .rollout_storage import RolloutStorage
 
+if TYPE_CHECKING:
+    from msk_envs.envs.base import MSKEnv
+
 
 class PPOTrainer:
 
-    def __init__(self, cfg: PPOConfig, envs: MSKEnv, eval_envs: MSKEnv, paths: RunPaths, device: torch.device):
+    def __init__(self, cfg: PPOConfig, envs: "MSKEnv", eval_envs: "MSKEnv", paths: RunPaths, device: torch.device):
         self.cfg = cfg
         self.envs = envs
         self.eval_envs = eval_envs
@@ -53,7 +57,7 @@ class PPOTrainer:
         # Separate actor and critic optimizers: Muon for the weight matrices and AdamW for the rest, or AdamW for all
         optimizer_kwargs = dict(
             lr=cfg.learning_rate, betas=tuple(cfg.adam_betas), weight_decay=cfg.weight_decay,
-            optimizer=cfg.optimizer, eps=cfg.adam_eps, fused=False, muon_momentum=cfg.muon_momentum,
+            optimizer=cfg.optimizer, eps=cfg.adam_eps, fused=device.type == "cuda", muon_momentum=cfg.muon_momentum,
             muon_nesterov=cfg.muon_nesterov, muon_ns_steps=cfg.muon_ns_steps,
             muon_adjust_lr_fn=cfg.muon_adjust_lr_fn)
         self.actor_optimizer = make_optimizer(self.actor, **optimizer_kwargs)
@@ -113,7 +117,7 @@ class PPOTrainer:
         with torch.no_grad():
             old_mu, old_sigma = data["old_mu"], data["old_sigma"]
             kl = torch.sum(
-                torch.log(sigma / old_sigma + 1e-5)
+                sigma.log() - old_sigma.log()
                 + (old_sigma.pow(2) + (old_mu - mu).pow(2)) / (2.0 * sigma.pow(2))
                 - 0.5,
                 dim=-1,
@@ -193,6 +197,7 @@ class PPOTrainer:
         if "actor_optimizer_state_dict" in checkpoint:
             self.actor_optimizer.load_state_dict(checkpoint["actor_optimizer_state_dict"])
             self.critic_optimizer.load_state_dict(checkpoint["critic_optimizer_state_dict"])
+            self.lr = self.actor_optimizer.param_groups[0]["lr"]
         else:  # saved with a single optimizer over the actor and critic
             logger.warning("Checkpoint has no per-network optimizer state; starting the optimizers fresh")
         if self.reward_normalizer is not None:
@@ -200,7 +205,7 @@ class PPOTrainer:
                 self.reward_normalizer.load_stats_state_dict(checkpoint["reward_normalizer_state"])
             else:  # saved before reward normalizer stats were checkpointed
                 logger.warning("Checkpoint has no reward normalizer state; reward scaling restarts from scratch")
-        return checkpoint.get("global_step", 0)
+        return checkpoint.get("global_step", -1) + 1  # saved after the update
 
     def train(self) -> None:
         cfg, envs, storage = self.cfg, self.envs, self.storage
@@ -208,6 +213,7 @@ class PPOTrainer:
             self.global_step = self.load_checkpoint(cfg.checkpoint_path)
 
         obs = envs.reset()
+        prev_dones = torch.zeros(envs.num_worlds, device=self.device)
         pbar = tqdm.tqdm(total=cfg.num_learning_iterations, initial=self.global_step)
         while self.global_step < cfg.num_learning_iterations:
             mark_step()
@@ -231,7 +237,8 @@ class PPOTrainer:
                     with torch.no_grad():
                         train_rewards = rewards
                         if self.reward_normalizer is not None:
-                            self.reward_normalizer.update_stats(rewards, dones.float())
+                            self.reward_normalizer.update_stats(rewards, prev_dones)
+                            prev_dones = dones.float()
                             train_rewards = self.reward_normalizer(rewards)
 
                         # Time-limit truncation is not a true terminal: bootstrap from the pre-reset obs

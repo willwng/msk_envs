@@ -63,11 +63,13 @@ class RolloutStorage:
             advantage = delta + gamma * lam * next_not_terminal * advantage
             self.advantages[t] = advantage
         self.returns.copy_(self.advantages + self.values)
-        self.advantages.copy_((self.advantages - self.advantages.mean()) / (self.advantages.std() + 1e-8))
+        std, mean = torch.std_mean(self.advantages, unbiased=self.advantages.numel() > 1)
+        self.advantages.sub_(mean).div_(std + 1e-8)
 
     def mini_batch_generator(self, num_mini_batches: int, num_epochs: int):
         batch_size = self.num_steps * self.num_envs
-        mini_batch_size = batch_size // num_mini_batches
+        if not 1 <= num_mini_batches <= batch_size:
+            raise ValueError("Expected between 1 and batch_size minibatches")
 
         # Flatten [T, N, ...] -> [T*N, ...]
         observations = self.observations.reshape(batch_size, -1)
@@ -81,15 +83,14 @@ class RolloutStorage:
 
         for _ in range(num_epochs):
             perm = torch.randperm(batch_size, device=self.device)
-            for i in range(num_mini_batches):
-                idx = perm[i * mini_batch_size:(i + 1) * mini_batch_size]
+            for idx in perm.tensor_split(num_mini_batches):
                 yield {
-                    "observations": observations[idx],
-                    "actions": actions[idx],
-                    "values": values[idx],
-                    "returns": returns[idx],
-                    "advantages": advantages[idx],
-                    "old_log_probs": log_probs[idx],
-                    "old_mu": mus[idx],
-                    "old_sigma": sigmas[idx],
+                    "observations": observations.index_select(0, idx),
+                    "actions": actions.index_select(0, idx),
+                    "values": values.index_select(0, idx),
+                    "returns": returns.index_select(0, idx),
+                    "advantages": advantages.index_select(0, idx),
+                    "old_log_probs": log_probs.index_select(0, idx),
+                    "old_mu": mus.index_select(0, idx),
+                    "old_sigma": sigmas.index_select(0, idx),
                 }

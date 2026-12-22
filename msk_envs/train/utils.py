@@ -6,7 +6,7 @@ import statistics
 import time
 from collections import deque
 from contextlib import contextmanager
-from typing import Any, Generator, Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import numpy as np
 import torch
@@ -33,12 +33,8 @@ def init_wandb_run(args):
     wandb_run_id = None
 
     if getattr(args, "resume", False):
-        checkpoint_path = ""
-        algo = getattr(args, "algo", "").lower()
-        if algo == "sac" and getattr(args.sac_config, "checkpoint_path", ""):
-            checkpoint_path = args.sac_config.checkpoint_path
-        elif algo == "td3" and getattr(args.td3_config, "checkpoint_path", ""):
-            checkpoint_path = args.td3_config.checkpoint_path
+        config = getattr(args, f"{args.algo}_config", None)
+        checkpoint_path = getattr(config, "checkpoint_path", "")
 
         if checkpoint_path:
             checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
@@ -141,64 +137,38 @@ def mark_step():
     torch.compiler.cudagraph_mark_step_begin()
 
 
-class TensorAverageMeter:
-    def __init__(self):
-        self.values = []
-
-    def add(self, x):
-        if isinstance(x, (int, float)):
-            self.values.append(float(x))
-        else:
-            if len(x.shape) == 0:
-                x = x.unsqueeze(0)
-            self.values.append(x.item() if x.numel() == 1 else x.mean().item())
-
-    def mean(self):
-        if len(self.values) == 0:
-            return 0
-        return sum(self.values) / len(self.values)
-
-    def clear(self):
-        self.values = []
-
-    def mean_and_clear(self):
-        mean = self.mean()
-        self.clear()
-        return mean
-
-
 class TensorAverageMeterDict:
+    """Keep detached metric sums on device until logging, including across CUDA graph replays."""
+
     def __init__(self):
-        self.data = {}
+        self.sums = {}
+        self.counts = {}
 
+    @torch.no_grad()
     def add(self, data_dict):
-        for k, v in data_dict.items():
-            # Originally used a defaultdict, this had lambda
-            # pickling issues with DDP.
-            if k not in self.data:
-                self.data[k] = TensorAverageMeter()
-            self.data[k].add(v)
-
-    def mean(self):
-        return {k: v.mean() for k, v in self.data.items()}
-
-    def clear(self):
-        self.data = {}
-
-    def mean_and_clear(self):
-        mean = self.mean()
-        self.clear()
-        return mean
+        for key, value in data_dict.items():
+            if isinstance(value, torch.Tensor):
+                value = value.detach().float()
+                value = value.reshape(()) if value.numel() == 1 else value.mean()
+            if key in self.sums:
+                self.sums[key] += value
+            else:
+                self.sums[key] = value.clone() if isinstance(value, torch.Tensor) else float(value)
+            self.counts[key] = self.counts.get(key, 0) + 1
 
     def get_metrics_and_clear(self):
-        accumulated_metrics = self.mean_and_clear()
-        # Convert tensor values to float for logging
         metrics = {}
-        for key, value in accumulated_metrics.items():
+        tensors = {}
+        for key, value in self.sums.items():
             if isinstance(value, torch.Tensor):
-                metrics[key] = value.item()
+                tensors.setdefault(value.device, {})[key] = value
             else:
-                metrics[key] = float(value)
+                metrics[key] = value / self.counts[key]
+        for group in tensors.values():
+            totals = torch.stack(list(group.values())).tolist()
+            metrics.update({k: v / self.counts[k] for k, v in zip(group, totals)})
+        self.sums.clear()
+        self.counts.clear()
         return metrics
 
 
@@ -237,31 +207,53 @@ class LoggingHelper:
         self.cur_reward_sum: torch.Tensor = torch.zeros(num_envs, dtype=torch.float, device=self.device)
         self.cur_episode_length: torch.Tensor = torch.zeros(num_envs, dtype=torch.float, device=self.device)
 
-    @contextmanager
-    def record_collection_time(self) -> Generator[None, None, None]:
-        """Record the time taken for collection."""
-        start_time = time.perf_counter()
-        yield
-        self.collection_time += time.perf_counter() - start_time
+        self._episodes = []
+        self._timings = []
 
     @contextmanager
-    def record_learn_time(self) -> Generator[None, None, None]:
-        """Record the time taken for learning."""
-        start_time = time.perf_counter()
-        yield
-        self.learn_time += time.perf_counter() - start_time
+    def _record_time(self, name):
+        if self.device.type == "cuda":
+            stream = torch.cuda.current_stream(self.device)
+            start = torch.cuda.Event(enable_timing=True)
+            end = torch.cuda.Event(enable_timing=True)
+            start.record(stream)
+            yield
+            end.record(stream)
+            self._timings.append((name, start, end))
+        else:
+            start = time.perf_counter()
+            yield
+            setattr(self, name, getattr(self, name) + time.perf_counter() - start)
 
+    def record_collection_time(self):
+        return self._record_time("collection_time")
+
+    def record_learn_time(self):
+        return self._record_time("learn_time")
+
+    @torch.no_grad()
     def update_episode_stats(self, rewards: torch.Tensor, dones: torch.Tensor) -> None:
-        """ Accumulate this step's rewards, and record the return and length of episodes that just finished """
-        self.cur_reward_sum += rewards
-        self.cur_episode_length += 1
+        self.cur_reward_sum.add_(rewards)
+        self.cur_episode_length.add_(1)
+        # Snapshot before resetting. Zero length marks unfinished worlds.
+        completed = torch.stack((self.cur_reward_sum, self.cur_episode_length), dim=1)
+        completed[:, 1].masked_fill_(~dones, 0)
+        self._episodes.append(completed)
+        self.cur_reward_sum.masked_fill_(dones, 0)
+        self.cur_episode_length.masked_fill_(dones, 0)
 
-        new_ids = (dones > 0).nonzero(as_tuple=False)
-        if len(new_ids) > 0:
-            self.rewbuffer.extend(self.cur_reward_sum[new_ids][:, 0].cpu().numpy().tolist())
-            self.lenbuffer.extend(self.cur_episode_length[new_ids][:, 0].cpu().numpy().tolist())
-            self.cur_reward_sum[new_ids] = 0
-            self.cur_episode_length[new_ids] = 0
+    def _flush_stats(self):
+        if self._episodes:
+            episodes = torch.cat(self._episodes)
+            recent = episodes[episodes[:, 1] > 0][-self.rewbuffer.maxlen:].cpu()
+            self.rewbuffer.extend(recent[:, 0].tolist())
+            self.lenbuffer.extend(recent[:, 1].tolist())
+            self._episodes.clear()
+        if self._timings:
+            self._timings[-1][2].synchronize()
+            for name, start, end in self._timings:
+                setattr(self, name, getattr(self, name) + start.elapsed_time(end) / 1000)
+            self._timings.clear()
 
     def post_epoch_logging(
             self,
@@ -275,10 +267,12 @@ class LoggingHelper:
         Log [loss_dict] and [extra_log_dicts] ({section_name: {metric_name: value}}) along with episode and timing
         stats, then reset the timers
         """
-        self.tot_timesteps += self.num_steps_per_env * self.num_envs
+        samples = len(self._episodes) * self.num_envs
+        self._flush_stats()
+        self.tot_timesteps += samples
         self.tot_time += self.collection_time + self.learn_time
         iteration_time = self.collection_time + self.learn_time
-        fps = int(self.num_steps_per_env * self.num_envs / (self.collection_time + self.learn_time + 1e-8))
+        fps = int(samples / (self.collection_time + self.learn_time + 1e-8))
 
         self._logging_to_writer(it=it, loss_dict=loss_dict, extra_log_dicts=extra_log_dicts, fps=fps)
         log_string = self._create_console_output(

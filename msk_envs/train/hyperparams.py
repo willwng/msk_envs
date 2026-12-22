@@ -85,8 +85,9 @@ class BaseArgs:
             checkpoint_path, found_exp_name, global_step = find_latest_checkpoint(self.exp_prefix)
             if checkpoint_path:
                 self.exp_name = found_exp_name
-                if self.algo in ["sac", "td3"]:
-                    algo_config(self).checkpoint_path = checkpoint_path
+                if self.algo == "qflex":
+                    raise ValueError("QFlex checkpoints do not support resuming training")
+                algo_config(self).checkpoint_path = checkpoint_path
                 print(f"Resuming training from checkpoint: {checkpoint_path} at global_step={global_step}")
             else:
                 print(f"No checkpoint found for exp_prefix '{self.exp_prefix}'. Starting new training.")

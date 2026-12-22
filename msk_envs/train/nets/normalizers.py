@@ -88,11 +88,10 @@ class EmpiricalNormalization(nn.Module):
         self._mean.copy_(self._mean + delta * (global_batch_size / new_count))
 
         # Update variance
-        delta2 = batch_mean - self._mean
         m_a = self._var * self.count
         m_b = batch_var * global_batch_size
-        M2 = m_a + m_b + delta2.pow(2) * (self.count * global_batch_size / new_count)
-        self._var.copy_(M2 / new_count)
+        M2 = m_a + m_b + delta.pow(2) * (self.count * global_batch_size / new_count)
+        self._var.copy_((M2 / new_count).clamp_min_(0))
         self._std.copy_(self._var.sqrt())
         self.count.copy_(new_count)
 
@@ -131,6 +130,7 @@ class RewardNormalizer(nn.Module):
             rewards: torch.Tensor,
             dones: torch.Tensor,
     ):
+        # dones refers to the previous transition, before this reward.
         self.G = self.gamma * (1 - dones) * self.G + rewards
         self.G_rms.update(self.G.view(-1, 1))
 
