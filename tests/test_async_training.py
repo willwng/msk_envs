@@ -25,6 +25,10 @@ def test_replay_handoff(monkeypatch, asynchronous):
     trainer.cfg = TD3Config(
         async_training=asynchronous, num_learning_iterations=5, learning_starts=2
     )
+    trainer.cfg.eval_freq = 3
+    trainer.cfg.record_fps = 120.0
+    evaluate = MagicMock()
+    monkeypatch.setattr(off_policy, "evaluate_policy", evaluate)
     trainer.rb = SimpleReplayBuffer(1, 5, 1, 1, 1, 0.99, torch.device("cpu"))
     env = trainer.envs
     state = torch.zeros(1, 1)
@@ -56,6 +60,8 @@ def test_replay_handoff(monkeypatch, asynchronous):
     env.post_sim_step.side_effect = finish
     off_policy.OffPolicyTrainer.train(trainer)
 
+    evaluate.assert_called_once()
+    assert evaluate.call_args.kwargs["delta_t_log"] == 1 / 120
     assert trainer.rb.ptr == trainer.global_step == 5
     assert trainer.rb.observations.flatten().tolist() == [0, 1, 2, 3, 4]
     assert trainer.rb.next_observations.flatten().tolist() == [1, 2, -3, 4, 5]

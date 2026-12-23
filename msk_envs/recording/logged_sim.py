@@ -48,15 +48,14 @@ class LoggedSim:
 
         # Frame data: logged every delta_t_log seconds
         self.is_adaptive = self.envs.is_adaptive
-        if self.is_adaptive:
-            self.num_sim_steps_per_log = 1
-        else:
-            self.num_sim_steps_per_log = math.ceil(self.delta_t_log / self.envs.delta_t_sim)
+        if not self.is_adaptive and self.delta_t_log < envs.delta_t_sim:
+            raise ValueError("Recording FPS cannot exceed the fixed simulation step rate")
         self.frame_data = [[] for _ in range(n_worlds)]
 
         self.n_worlds = n_worlds
         self.curr_policy_step = 0
         self.curr_sim_step = 0
+        self.frames_logged = 0
         self.device = device
 
         # Index to name lookups
@@ -166,28 +165,32 @@ class LoggedSim:
             # to avoid device clock reads and tiny steps at coincident boundaries.
             start = control_start = self.curr_policy_step * self.envs.delta_t
             end = (self.curr_policy_step + 1) * self.envs.delta_t
-            target = (self.curr_sim_step + 1) * self.delta_t_log
+            target = (self.frames_logged + 1) * self.delta_t_log
             while target <= end + self.TIME_EPS:
                 if abs(target - end) <= self.TIME_EPS:
                     target = end
                 dt = self.envs.delta_t if target == end and start == control_start else target - start
                 self.perform_step(dt, 1, log=True)
-                self.curr_sim_step += 1
+                self.frames_logged += 1
                 start = target
-                target = (self.curr_sim_step + 1) * self.delta_t_log
+                target = (self.frames_logged + 1) * self.delta_t_log
             if start < end:
                 dt = self.envs.delta_t if start == control_start else end - start
                 self.perform_step(dt, 1, log=False)
                 self.perform_post()
         else:
             remaining = self.envs.sim_steps_per_env_step
+            log = False
             while remaining:
-                until_frame = self.num_sim_steps_per_log - self.curr_sim_step % self.num_sim_steps_per_log
-                count = min(remaining, until_frame)
-                self.perform_step(self.envs.delta_t_sim, count, log=count == until_frame)
+                # Round absolute frame times to the nearest physics step to avoid cumulative drift.
+                target = round((self.frames_logged + 1) * self.delta_t_log / self.envs.delta_t_sim)
+                count = min(remaining, target - self.curr_sim_step)
                 self.curr_sim_step += count
+                log = self.curr_sim_step == target
+                self.perform_step(self.envs.delta_t_sim, count, log=log)
+                self.frames_logged += int(log)
                 remaining -= count
-            if self.curr_sim_step % self.num_sim_steps_per_log:
+            if not log:
                 self.perform_post()
 
         # Now the policy step is done
@@ -200,6 +203,7 @@ class LoggedSim:
     def reset(self):
         self.curr_policy_step = 0
         self.curr_sim_step = 0
+        self.frames_logged = 0
         self.finished[:] = 0
         self.rewards[:] = 0
         self.episode_length[:] = 0

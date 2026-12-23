@@ -51,6 +51,7 @@ def test_score_and_record_are_independent(monkeypatch):
     trainer.actor = torch.nn.Identity()
     trainer.device = torch.device("cpu")
     trainer.eval_envs = MagicMock(delta_t=1/30)
+    trainer.cfg.record_fps = 60.0
     trainer.envs = trainer.paths = None
     trainer.logging_helper = SimpleNamespace(writer=MagicMock())
     trainer.global_step = 100
@@ -65,7 +66,7 @@ def test_score_and_record_are_independent(monkeypatch):
     trainer.evaluate(record=True)
     score.assert_called_once()
     assert not trainer.actor.training
-    assert record.call_args.kwargs == {"delta_t_log": 1/30, "analytics": False}
+    assert record.call_args.kwargs == {"delta_t_log": 1/60, "analytics": False}
 
 
 def test_ppo_eval_uses_mean_actions_and_frozen_normalizer():

@@ -224,7 +224,8 @@ class OffPolicyTrainer:
 
                 if step % cfg.eval_freq == 0:
                     logger.info(f"Evaluating at global step {step}")
-                    evaluate_policy(self.eval_envs, self.eval_policy(), self.paths, step, self.device)
+                    evaluate_policy(self.eval_envs, self.eval_policy(), self.paths, step, self.device,
+                                    delta_t_log=1.0 / getattr(cfg, "record_fps", 100.0))
 
             if self.global_step >= cfg.num_learning_iterations:
                 break

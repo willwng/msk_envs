@@ -233,7 +233,8 @@ class PPOTrainer:
             with evaluation_rng(self.device, self.cfg.eval_seed):
                 if record:
                     return evaluate_policy(self.eval_envs, policy, self.paths, self.global_step, self.device,
-                                           delta_t_log=self.eval_envs.delta_t, analytics=self.cfg.record_analytics)
+                                           delta_t_log=1.0 / self.cfg.record_fps,
+                                           analytics=self.cfg.record_analytics)
                 metrics = score_policy(self.eval_envs, policy)
                 for name, value in metrics.items():
                     self.logging_helper.writer.add_scalar(f"Eval/{name}", value, self.global_step)

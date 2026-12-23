@@ -1,3 +1,4 @@
+import math
 from dataclasses import dataclass
 from typing import Literal
 
@@ -131,3 +132,9 @@ class TD3Config:
     """ Evaluation """
     num_eval_envs: int = 1
     eval_freq: int = 1000
+    record_fps: float = 100.0
+    """FPS for recordings (independent of the policy control rate)."""
+
+    def __post_init__(self):
+        if not math.isfinite(self.record_fps) or self.record_fps <= 0:
+            raise ValueError("record_fps must be finite and positive")

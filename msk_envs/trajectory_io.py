@@ -92,10 +92,11 @@ def to_animation(data) -> dict:
 
 
 def trajectory_fps(frames: list[dict], default: float = 30.0) -> float:
-    """ Playback rate matching the recording rate (frames are evenly spaced in time) """
-    if len(frames) < 2 or frames[1]["time"] <= frames[0]["time"]:
+    """Average over the recording because fixed-step frame times may be quantized."""
+    if len(frames) < 2:
         return default
-    return 1.0 / (frames[1]["time"] - frames[0]["time"])
+    duration = frames[-1]["time"] - frames[0]["time"]
+    return (len(frames) - 1) / duration if duration > 0 else default
 
 
 def _round(values) -> list:
