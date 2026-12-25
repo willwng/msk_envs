@@ -33,8 +33,8 @@ def run(args: BaseArgs, device: torch.device) -> None:
     """ Build the training and eval envs, and train with the algo selected by args.algo """
     cfg = algo_config(args)
     if args.algo == "sapo":
-        if args.env_config.env_variant != DerivedEnv.SPRINT:
-            raise ValueError("SAPO supports sprint")
+        if args.env_config.env_variant not in (DerivedEnv.SPRINT, DerivedEnv.IMITATION):
+            raise ValueError("SAPO supports sprint and imitation")
         cfg.validate()
         if isinstance(args.env_config, EnvConfigSprinterExp):
             cfg.model = "sprinterexp"

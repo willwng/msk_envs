@@ -27,6 +27,7 @@ class DerivedEnv(Enum):
     CARIOCA = 7
     VERTICAL = 8
     LOCOMOTION = 9
+    IMITATION = 10
 
 
 @dataclass
@@ -181,6 +182,21 @@ class EnvConfigSprinterExp(EnvConfig):
     integrator_accuracy: float = 0.01
     # Noisy sprint starts can need sub-10us steps to meet Bolt's adaptive tolerance.
     integrator_min_step_size: float = 1e-6
+
+
+@dataclass
+class EnvConfigImitation(EnvConfigSprinter):
+    env_variant: DerivedEnv = DerivedEnv.IMITATION
+    # Uncapped motion resets can require sub-microsecond retries at impact.
+    integrator_min_step_size: float = 1e-7
+    generalist: bool = False
+    references: tuple[str, ...] = ()
+    reference: str = "models/sprint_references/run0500cms.npz"
+    delta_t: float = .01
+    apply_start_noise: bool = False
+    apply_swap_lr: bool = False
+    enforce_ground_contact: bool = False
+    default_activation: float = .1
 
 
 EnvConfigUnion = Union[

@@ -12,7 +12,7 @@ from typing import Literal, Union
 import tyro
 from typing_extensions import Annotated
 
-from msk_envs.envs.config import DerivedEnv, EnvConfig, EnvConfigUnion
+from msk_envs.envs.config import DerivedEnv, EnvConfig, EnvConfigImitation, EnvConfigUnion
 from msk_envs.train.common import print_config
 from msk_envs.train.ppo.config import PPOConfig
 from msk_envs.train.qflex.config import QFlexConfig
@@ -299,7 +299,32 @@ class VerticalConfig(BaseArgs):
         )
 
 
+@dataclass
+class ImitationConfig(BaseArgs):
+    """Track a single reference or a library of 100 Hz sprinter motions."""
+    algo: Literal["sapo", "ppo"] = "sapo"
+    env_config: EnvConfigImitation = field(
+        default_factory=lambda: EnvConfigImitation(generalist=True, default_activation=.05))
+    sapo_config: SAPOConfig = field(default_factory=SAPOConfig.tracking)
+    library: str | None = None
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.library:
+            if not self.env_config.generalist:
+                raise ValueError("A motion library requires generalist observations")
+            self.env_config.references = read_library(Path(self.library))
+
+
+def read_library(path: Path) -> tuple[str, ...]:
+    refs = tuple(s.strip() for s in path.read_text().splitlines() if s.strip() and not s.lstrip().startswith("#"))
+    if not refs or len(set(refs)) != len(refs):
+        raise ValueError("Library must contain a nonempty list of unique reference paths")
+    return refs
+
+
 Config = Union[
+    Annotated[ImitationConfig, tyro.conf.subcommand(name="imitation")],
     Annotated[SprintConfig, tyro.conf.subcommand(name="sprint")],
     Annotated[SprintBlockStartConfig, tyro.conf.subcommand(name="blockstart")],
     Annotated[BackpedalConfig, tyro.conf.subcommand(name="backpedal")],

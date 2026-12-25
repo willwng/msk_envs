@@ -129,6 +129,35 @@ class SprintRollout:
 
 
 
+class ImitationRollout(SprintRollout):
+    """Share reference timing, rewards and resets with the native imitation task."""
+
+    def __init__(self, env):
+        self.env = env
+        self._setup_sim(env.m, env.num_worlds, env.device)
+
+    def observe(self, state):
+        if self.env.generalist:
+            return self.env.motion.observe(state.q,state.v,self.fiber_lengths(state),self.env.frame)
+        return torch.cat((super().observe(state), self.env.motion.features(state.q, self.env.frame)), -1)
+
+    def advance(self, state, action, *, with_survival=False):
+        env = self.env
+        control = (action.clamp(-1, 1) + 1) * .5
+        state = self.sim.step(state, control, env.delta_t)
+        env._pre_step()
+        pose, velocity = self.sim.contacts.kinematics(state.q, state.v)
+        if env.generalist:
+            terms,failed,_ = env.motion.score(state.q,state.v,pose,velocity,env.frame)
+            reward = sum(env.reward_lambdas[k.replace("rew_", "lambda_")] * v for k,v in terms.items())
+            return state,reward,failed|env.at_end(),torch.zeros_like(failed)
+        terms = env.motion.rewards(env.motion.errors(state.q, state.v, pose, env.frame))
+        reward = sum(env.reward_lambdas[k.replace("rew_", "lambda_")] * v for k, v in terms.items())
+        rotations = pose[..., 3:].detach()
+        positions = pose[..., :3].detach() + rotate_vec(rotations, self.com.expand_as(pose[..., :3]))
+        done = env.failure(state.q.detach(), positions, rotations) | (env.frame == env.motion.last)
+        return state, reward, done, torch.zeros_like(done)
+
 def make_actor(env):
     actor = DeterministicPolicy(env.num_obs(), env.num_actions(), env.num_worlds, hidden_dim=256,
                                 std_min=0., std_max=0., device=env.device)

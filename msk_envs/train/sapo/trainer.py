@@ -95,11 +95,16 @@ def critic(n_obs, widths, norm_after_activation):
 
 
 def training_rollout(env, cfg):
+    from msk_envs.envs.imitation import ImitationEnv
     from msk_envs.envs.lanes import SprintingEnv
-    from msk_envs.train.bptt import SprintRollout
+    from msk_envs.train.bptt import ImitationRollout, SprintRollout
 
+    if isinstance(env, ImitationEnv):
+        if cfg.contact != "smooth" or cfg.transition_speed != 0.01:
+            raise ValueError("Imitation uses smooth friction at 0.01 m/s")
+        return ImitationRollout(env)
     if type(env) is not SprintingEnv:
-        raise ValueError("SAPO requires sprint observations and rewards")
+        raise ValueError("SAPO requires sprint or imitation observations and rewards")
     speed = cfg.transition_speed if cfg.contact == "smooth" else None
     rollout = SprintRollout(env, min_transition=speed)
     if cfg.contact == "detach":

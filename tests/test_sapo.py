@@ -244,6 +244,51 @@ def test_analytical_sprint_update(mode):
         assert trainer.value_opt.state[p]["step"].item() == 20
         assert trainer.checkpoint()["args"]["critic_mode"] == mode
 
+def test_sapo_shared_config_and_checkpoint(tmp_path, monkeypatch):
+    import sys
+    from msk_envs.train.common import RunPaths
+    from msk_envs.train.hyperparams import algo_config, get_args
+    from msk_envs.train.inference import policy_from_checkpoint
+    from msk_envs.train.train import TRAINERS
+
+    monkeypatch.chdir(tmp_path)
+    library = tmp_path / "motions.txt"
+    library.write_text("# Training split\nforward.npz\nturn.npz\n")
+    monkeypatch.setattr(sys, "argv", [
+        "train", "imitation", "--algo", "sapo", "--library", str(library), "--disable-wandb",
+        "--sapo-config.num-envs", "4", "--sapo-config.num-learning-iterations", "1",
+        "--sapo-config.horizon", "2", "--sapo-config.actor-hidden-dims", "32", "16",
+        "--sapo-config.critic-hidden-dims", "12", "8", "4",
+    ])
+    args = get_args()
+    cfg = algo_config(args)
+    assert TRAINERS[args.algo] is SAPOTrainer
+    assert args.env_config.references == ("forward.npz", "turn.npz")
+    assert cfg.actor_hidden_dims == (32, 16)
+    assert cfg.norm_after_activation and cfg.log_std_mode == "clamp"
+    state = namedtuple("State", "q")
+    q = torch.randn(4, 3)
+    env = SimpleNamespace(device=torch.device("cpu"), delta_t=.01, num_worlds=4, num_muscles=3,
+                          num_obs=lambda: 3, num_actions=lambda: 3, reset=lambda: q, d=q)
+
+    def advance(s, action):
+        done = torch.zeros(4, dtype=torch.bool)
+        return state(s.q + action), action.sum(-1), done, done
+
+    rollout = SimpleNamespace(env=env, sim=SimpleNamespace(state=state), observe=lambda s: s.q,
+                              advance=advance)
+    paths = RunPaths("test")
+    trainer = SAPOTrainer(cfg, paths=paths, rollout=rollout)
+    assert [m.out_features for m in trainer.critics[0] if isinstance(m, torch.nn.Linear)] == [12, 8, 4, 1]
+    trainer.train()
+    ck = torch.load(paths.checkpoint(1), weights_only=True, map_location="cpu")
+    assert "generalist" not in ck["args"]
+    assert ck["args"]["actor_hidden_dims"] == (32, 16)
+    policy = policy_from_checkpoint(ck, deterministic=True)
+    assert policy.algo == "sapo"
+    torch.testing.assert_close(policy(q), trainer.ema(trainer.normalize(q))[0])
+
+
 def test_sapo_cli_defaults_and_validation(monkeypatch):
     import sys
     from msk_envs.train.hyperparams import get_args

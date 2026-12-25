@@ -6,11 +6,13 @@ from .carioca import CariocaEnv
 from .config import DerivedEnv, EnvConfig
 from .curve import CurvedTrackEnv
 from .hurdles import HurdlesEnv
+from .imitation import ImitationEnv
 from .lanes import BackPedalEnv, HopEnv, SideShuffleEnv, SprintingEnv
 from .locomotion import LocomotionEnv
 from .vertical import VerticalEnv
 
 ENV_CLASSES: dict[DerivedEnv, type[MSKEnv]] = {
+    DerivedEnv.IMITATION: ImitationEnv,
     DerivedEnv.SPRINT: SprintingEnv,
     DerivedEnv.SPRINT_BLOCK_START: BlockStartSprintingEnv,
     DerivedEnv.BACKPEDAL: BackPedalEnv,

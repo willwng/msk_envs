@@ -46,6 +46,36 @@ class SAPOConfig:
     integration_retries: int = 0
 
     @classmethod
+    def tracking(cls):
+        """Multi-motion tracking preset. All fields remain independently configurable."""
+        return cls(
+            num_envs=4096,
+            horizon=32,
+            num_learning_iterations=1080,
+            lr=0.002,
+            critic_lr=0.0005,
+            actor_hidden_dims=(1024, 1024, 512),
+            norm_after_activation=True,
+            log_std_max=2.0,
+            log_std_mode="clamp",
+            stable_tanh=True,
+            mean_weight_range=0.001,
+            muscle_bias=-1.5,
+            motor_bias=-1.5,
+            zero_std_head=False,
+            initial_alpha=0.1,
+            entropy_per_action=-0.5,
+            optimizer="adamw",
+            ema_rate=None,
+            actor_clip=0.5,
+            critic_clip=0.5,
+            critic_batches=4,
+            decay_updates=1500,
+            contact="smooth",
+            integration_retries=4,
+        )
+
+    @classmethod
     def from_options(cls, args):
         """Extract SAPO options from the standalone sprint experiments."""
         from dataclasses import fields
