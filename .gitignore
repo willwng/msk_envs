@@ -46,3 +46,6 @@ dashboard/data/
 .cache/
 warp_cache*/
 
+# Local tests and utilities
+/tests/
+/tools/
