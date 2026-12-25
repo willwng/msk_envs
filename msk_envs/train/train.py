@@ -1,7 +1,7 @@
 """
 Train a policy on a task env:
 
-    python -m msk_envs.train.train <task> --algo <td3|sac|qflex|ppo> [options] env-config:<model> [env options]
+    python -m msk_envs.train.train <task> --algo <td3|sac|qflex|ppo|sapo> [options] env-config:<model> [env options]
 
 See hyperparams.py for the tasks and their defaults.
 """
@@ -9,6 +9,8 @@ import torch
 import warp as wp
 
 from msk_envs.envs import make_env
+from msk_envs.envs.config import DerivedEnv, EnvConfigSprinterExp
+from msk_envs.train.sapo import SAPOTrainer
 from msk_envs.train.common import RunPaths
 from msk_envs.train.hyperparams import BaseArgs, algo_config, get_args, pretty_print_base_args
 from msk_envs.train.ppo.evaluation import evaluation_rng
@@ -23,15 +25,24 @@ TRAINERS = {
     "sac": SACTrainer,
     "qflex": QFlexTrainer,
     "ppo": PPOTrainer,
+    "sapo": SAPOTrainer,
 }
 
 
 def run(args: BaseArgs, device: torch.device) -> None:
     """ Build the training and eval envs, and train with the algo selected by args.algo """
     cfg = algo_config(args)
-    env_kwargs = dict(env_config=args.env_config, device=device, cuda_graph=device.type == "cuda")
+    if args.algo == "sapo":
+        if args.env_config.env_variant != DerivedEnv.SPRINT:
+            raise ValueError("SAPO supports sprint")
+        cfg.validate()
+        if isinstance(args.env_config, EnvConfigSprinterExp):
+            cfg.model = "sprinterexp"
+    env_kwargs = dict(env_config=args.env_config, device=device, cuda_graph=device.type == "cuda" and args.algo != "sapo")
     envs = make_env(num_envs=cfg.num_envs, requires_visuals=False, **env_kwargs)
-    if args.algo == "ppo":
+    if args.algo == "sapo":
+        eval_envs = None
+    elif args.algo == "ppo":
         eval_envs = None
         if cfg.eval_freq > 0 or cfg.record_freq > 0:
             with evaluation_rng(device, cfg.eval_seed):
@@ -54,7 +65,12 @@ def main():
 
     if args.use_wandb:
         init_wandb_run(args)
-    run(args, torch.device(device_str))
+    device = torch.device(device_str)
+    if args.algo == "sapo":
+        with torch.cuda.device(device), wp.ScopedStream(wp.stream_from_torch(torch.cuda.current_stream(device))):
+            run(args, device)
+    else:
+        run(args, device)
 
 
 if __name__ == "__main__":

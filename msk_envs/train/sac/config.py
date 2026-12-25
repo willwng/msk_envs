@@ -117,3 +117,8 @@ class SACConfig:
     """ Evaluation """
     num_eval_envs: int = 1
     eval_freq: int = 1000
+
+    @property
+    def actor_hidden_dims(self) -> tuple[int, ...]:
+        width = self.actor_hidden_dim
+        return width, width // 2, width // 4

@@ -71,8 +71,7 @@ class LanesEnv(MSKEnv):
             "rew_muscle_passive": rew_muscle_passive.detach(),
         }
 
-    def _is_body_facing_direction(self, body_id):
-        body_rot = self.body_rotations[:, body_id]
+    def _facing_direction(self, body_rot):
         body_fwd = rotate_vec(body_rot, self.fwd_axis)
         body_fwd = body_fwd[:, [FWD_IDX, SIDE_IDX]]  # Only care about x/z components
         body_fwd = body_fwd / torch.norm(body_fwd, dim=1, keepdim=True)
@@ -81,15 +80,18 @@ class LanesEnv(MSKEnv):
         return facing_direction.detach()
 
     def _get_lane_terminated(self) -> torch.Tensor:
+        return self.lane_terminated(self.body_positions, self.body_rotations)
+
+    def lane_terminated(self, positions, rotations) -> torch.Tensor:
         """ Fallen, a toe out of the lane, or the pelvis not facing the target direction """
-        fallen = has_fallen(root_pos=self.root_pos, ground_rotation=self.ground_rotation)
+        fallen = has_fallen(root_pos=positions[:, self.root_id], ground_rotation=self.ground_rotation)
 
         toes_out = torch.zeros_like(fallen, dtype=torch.bool)
         for body_idx in self.toes_ids:
-            body_pos = self.body_positions[:, body_idx]
+            body_pos = positions[:, body_idx]
             toes_out |= (torch.abs(body_pos[:, SIDE_IDX]) > self.lane_width)
 
-        not_facing_direction = ~self._is_body_facing_direction(self.root_id)
+        not_facing_direction = ~self._facing_direction(rotations[:, self.root_id])
         return fallen | toes_out | not_facing_direction
 
     def _get_terminated(self):

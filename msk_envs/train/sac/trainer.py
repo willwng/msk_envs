@@ -35,7 +35,7 @@ class SACTrainer(OffPolicyTrainer):
             n_obs=self.n_obs,
             n_act=self.n_act,
             num_envs=cfg.num_envs,
-            hidden_dim=cfg.actor_hidden_dim,
+            hidden_dims=cfg.actor_hidden_dims,
             log_std_max=cfg.log_std_max,
             log_std_min=cfg.log_std_min,
             use_tanh=cfg.use_tanh,

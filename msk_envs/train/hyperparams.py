@@ -17,15 +17,16 @@ from msk_envs.train.common import print_config
 from msk_envs.train.ppo.config import PPOConfig
 from msk_envs.train.qflex.config import QFlexConfig
 from msk_envs.train.sac.config import SACConfig
+from msk_envs.train.sapo.config import SAPOConfig
 from msk_envs.train.td3.config import TD3Config
 from msk_envs.train.utils import find_latest_checkpoint
 
-ALGO_CONFIG_TITLES = {"td3": "TD3", "sac": "SAC", "qflex": "QFlex", "ppo": "PPO"}
+ALGO_CONFIG_TITLES = {"td3": "TD3", "sac": "SAC", "qflex": "QFlex", "ppo": "PPO", "sapo": "SAPO"}
 
 
 @dataclass
 class BaseArgs:
-    algo: Literal["td3", "sac", "qflex", "ppo"] = "td3"
+    algo: Literal["td3", "sac", "qflex", "ppo", "sapo"] = "td3"
     project: str = "msk_sprinter"
     exp_prefix: str = ""
     exp_name: str = ""
@@ -40,6 +41,7 @@ class BaseArgs:
     sac_config: SACConfig = field(default_factory=SACConfig)
     qflex_config: QFlexConfig = field(default_factory=QFlexConfig)
     ppo_config: PPOConfig = field(default_factory=PPOConfig)
+    sapo_config: SAPOConfig = field(default_factory=SAPOConfig)
 
     def _apply_env_overrides(self, pose_name: str = None, **overrides):
         """
@@ -81,6 +83,8 @@ class BaseArgs:
             setattr(self.env_config, key, user_cli_value)
 
     def __post_init__(self):
+        if self.resume and self.algo == "sapo":
+            raise ValueError("SAPO checkpoints support inference only")
         if self.resume and self.exp_prefix:
             checkpoint_path, found_exp_name, global_step = find_latest_checkpoint(self.exp_prefix)
             if checkpoint_path:

@@ -10,7 +10,7 @@ class GaussianPolicy(nn.Module):
             n_obs: int,
             n_act: int,
             num_envs: int,
-            hidden_dim: int,
+            hidden_dims: tuple[int, ...],
             log_std_max: float,
             log_std_min: float,
             use_tanh: bool = True,
@@ -18,8 +18,18 @@ class GaussianPolicy(nn.Module):
             device: torch.device | str | None = None,
             action_scale: torch.Tensor | None = None,
             action_bias: torch.Tensor | None = None,
+            norm_after_activation: bool = False,
+            log_std_mode: str = "tanh",
+            stable_tanh: bool = False,
+            zero_std_head: bool = True,
     ):
         super().__init__()
+        if log_std_mode not in ("tanh", "clamp"):
+            raise ValueError(f"Unknown log std mode {log_std_mode}")
+        self.log_std_mode = log_std_mode
+        self.norm_after_activation = norm_after_activation
+        self.stable_tanh = stable_tanh
+        self.zero_std_head = zero_std_head
         self.n_obs = n_obs
         self.n_act = n_act
         self.log_std_max = log_std_max
@@ -27,7 +37,7 @@ class GaussianPolicy(nn.Module):
         self.use_tanh = use_tanh
         self.n_envs = num_envs
         self.device = device
-        self.hidden_dim = hidden_dim
+        self.hidden_dims = hidden_dims
         self.use_layer_norm = use_layer_norm
 
         # Setup the network - this will be overridden in subclasses if needed
@@ -50,34 +60,29 @@ class GaussianPolicy(nn.Module):
 
     def _setup_network_with_input_dim(self, input_dim: int) -> None:
         """Setup network with specific input dimension."""
-        self.net = nn.Sequential(
-            nn.Linear(input_dim, self.hidden_dim, device=self.device),
-            nn.LayerNorm(self.hidden_dim, device=self.device) if self.use_layer_norm else nn.Identity(),
-            nn.SiLU(),
-            nn.Linear(self.hidden_dim, self.hidden_dim // 2, device=self.device),
-            nn.LayerNorm(self.hidden_dim // 2, device=self.device) if self.use_layer_norm else nn.Identity(),
-            nn.SiLU(),
-            nn.Linear(self.hidden_dim // 2, self.hidden_dim // 4, device=self.device),
-            nn.LayerNorm(self.hidden_dim // 4, device=self.device) if self.use_layer_norm else nn.Identity(),
-            nn.SiLU(),
-        )
-        self.fc_mu = nn.Sequential(
-            nn.Linear(self.hidden_dim // 4, self.n_act, device=self.device),
-        )
-        self.fc_logstd = nn.Linear(self.hidden_dim // 4, self.n_act, device=self.device)
-        nn.init.constant_(self.fc_mu[0].weight, 0.0)
-        nn.init.constant_(self.fc_mu[0].bias, 0.0)
-        nn.init.constant_(self.fc_logstd.weight, 0.0)
-        nn.init.constant_(self.fc_logstd.bias, 0.0)
+        layers = []
+        for width in self.hidden_dims:
+            layers.append(nn.Linear(input_dim, width, device=self.device))
+            norm = nn.LayerNorm(width, device=self.device) if self.use_layer_norm else nn.Identity()
+            layers.extend((nn.SiLU(), norm) if self.norm_after_activation else (norm, nn.SiLU()))
+            input_dim = width
+        self.net = nn.Sequential(*layers)
+        self.fc_mu = nn.Sequential(nn.Linear(input_dim, self.n_act, device=self.device))
+        self.fc_logstd = nn.Linear(input_dim, self.n_act, device=self.device)
+        nn.init.zeros_(self.fc_mu[0].weight)
+        nn.init.zeros_(self.fc_mu[0].bias)
+        if self.zero_std_head:
+            nn.init.zeros_(self.fc_logstd.weight)
+            nn.init.zeros_(self.fc_logstd.bias)
 
     def forward(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         x = self.net(obs)
         mean = self.fc_mu(x)
         log_std = self.fc_logstd(x)
-        log_std = torch.tanh(log_std)
-        log_std = self.log_std_min + 0.5 * (self.log_std_max - self.log_std_min) * (
-                log_std + 1
-        )  # From SpinUp / Denis Yarats
+        if self.log_std_mode == "clamp":
+            log_std = log_std.clamp(self.log_std_min, self.log_std_max)
+        else:
+            log_std = self.log_std_min + 0.5 * (self.log_std_max - self.log_std_min) * (torch.tanh(log_std) + 1)
 
         if self.use_tanh:
             tanh_mean = torch.tanh(mean)
@@ -106,7 +111,10 @@ class GaussianPolicy(nn.Module):
             # Compute log probability with proper Jacobian correction
             log_prob = dist.log_prob(raw_action)
             # Jacobian correction for tanh transformation
-            log_prob -= torch.log(1 - tanh_action.pow(2) + 1e-6)
+            if self.stable_tanh:
+                log_prob -= 2 * (0.6931471805599453 - raw_action - nn.functional.softplus(-2 * raw_action))
+            else:
+                log_prob -= torch.log(1 - tanh_action.pow(2) + 1e-6)
             # Jacobian correction for scaling transformation
             log_prob -= torch.log(self.action_scale + 1e-6)
         else:

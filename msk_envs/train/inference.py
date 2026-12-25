@@ -1,5 +1,5 @@
 """
-Inference policies (observations -> actions) from training checkpoints, for TD3, SAC and PPO.
+Inference policies (observations -> actions) from training checkpoints, for TD3, SAC, SAPO and PPO.
 
     policy = load_policy("models/<exp>/<exp>_<step>.pt")  # deterministic=True for the mean action
     actions = policy(obs)  # sampled, for the stochastic policies (SAC, PPO)
@@ -33,7 +33,7 @@ class InferencePolicy(nn.Module):
         x = self.obs_normalizer(obs)
         if self.obs_clip is not None:
             x = x.clamp(-self.obs_clip, self.obs_clip)
-        if self.algo == "sac":
+        if self.algo in ("sac", "sapo"):
             return self.actor.explore(x, deterministic=self.deterministic)
         if self.algo == "ppo" and not self.deterministic:
             return self.actor.act_inference(x)
@@ -47,7 +47,7 @@ def _detect_algo(actor_state: dict) -> str:
         return "sac"
     if "fc_mu.0.weight" in actor_state:
         return "td3"
-    raise ValueError("Unsupported checkpoint: only TD3, SAC and PPO policies can be loaded for inference")
+    raise ValueError("Unsupported checkpoint: only TD3, SAC, SAPO and PPO policies can be loaded for inference")
 
 
 def _build_actor(algo: str, actor_state: dict, args: dict) -> nn.Module:
@@ -62,12 +62,20 @@ def _build_actor(algo: str, actor_state: dict, args: dict) -> nn.Module:
             std_max=args["std_max"],
             use_layer_norm=args["use_layer_norm"],
         )
-    if algo == "sac":
+    if algo in ("sac", "sapo"):
+        # Older SAC and SAPO checkpoints saved only the first width.
+        widths = args.get("actor_hidden_dims")
+        if widths is None:
+            widths = tuple(actor_state[f"net.{i}.weight"].shape[0] for i in (0, 3, 6))
+        legacy = args.get("generalist", False)
         return GaussianPolicy(
+            hidden_dims=tuple(widths),
+            norm_after_activation=args.get("norm_after_activation", legacy),
+            log_std_mode=args.get("log_std_mode", "clamp" if legacy else "tanh"),
+            stable_tanh=args.get("stable_tanh", legacy),
             n_obs=actor_state["net.0.weight"].shape[-1],
             n_act=actor_state["fc_mu.0.weight"].shape[0],
             num_envs=args["num_envs"],
-            hidden_dim=args["actor_hidden_dim"],
             log_std_max=args["log_std_max"],
             log_std_min=args["log_std_min"],
             use_tanh=args["use_tanh"],
@@ -96,6 +104,9 @@ def policy_from_checkpoint(checkpoint: dict, deterministic: bool = False) -> Inf
     """
     actor_state = checkpoint["actor_state_dict"]
     algo = _detect_algo(actor_state)
+    # A PPO warm start still needs the unsquashed PPO sampling path.
+    if algo == "sac" and checkpoint.get("algo") == "sapo":
+        algo = "sapo"
     actor = _build_actor(algo, actor_state, checkpoint["args"])
     actor.load_state_dict(actor_state)
 
