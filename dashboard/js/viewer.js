@@ -1,5 +1,5 @@
 // Trajectory viewer: builds the scene once per trajectory and updates it in place every frame. Playback runs here, in
-// the browser; dashboard.py only picks the file (window.mskViewer.load). Animation format: msk_envs/trajectory_io.py
+// the browser; dashboard.py only picks the file (window.mskViewer.load). Animation format: msk_envs/record/io.py
 import * as THREE from "three";
 import {OrbitControls} from "three/addons/controls/OrbitControls.js";
 import {RoomEnvironment} from "three/addons/environments/RoomEnvironment.js";
@@ -58,17 +58,12 @@ class Viewer {
                 depthWrite: false}),
             wrap: new THREE.MeshStandardMaterial({color: 0x4fb0ff, roughness: 0.3, transparent: true, opacity: 0.28,
                 depthWrite: false, side: THREE.DoubleSide}),
-            beam: new THREE.MeshStandardMaterial({color: 0xeee6d6, roughness: 0.7}),
-            target: new THREE.MeshStandardMaterial({color: 0x87ceeb, transparent: true, opacity: 0.8}),
-            targetActive: new THREE.MeshStandardMaterial({color: 0x6aeb9d, transparent: true, opacity: 0.8}),
             force: new THREE.MeshStandardMaterial({color: 0x00ff00}),
         };
         this.unit = {
             cylinder: new THREE.CylinderGeometry(1, 1, 1, 12).translate(0, 0.5, 0),
             cone: new THREE.ConeGeometry(1, 1, 16).translate(0, 0.5, 0),
-            sphere: new THREE.SphereGeometry(1, 20, 14),
         };
-        this.colorMaterials = new Map();
 
         this.anim = null;
         this.frame = 0;
@@ -141,10 +136,10 @@ class Viewer {
 
         // Track markings
         const env = new THREE.Group();
-        const settings = anim.scene_settings || {};
+        const settings = anim.scene_settings;
         if (settings.meter_markers) setupNumbers(env);
         if (settings.lanes) setupLanes(env, settings.lane_width);
-        if (settings.curve) setupCurve(env, settings.curve_direction ?? 1);
+        if (settings.curve) setupCurve(env, settings.curve_direction);
         if (settings.axes) setupAxes(env);
         world.add(env);
 
@@ -182,7 +177,7 @@ class Viewer {
         this.groundIndex = anim.colliders.findIndex(c => c.geom_type === 0);  // the plane moves the ground
 
         // Wrapping surfaces
-        this.wrapObjects = (anim.wrap_surfaces || []).map(s => {
+        this.wrapObjects = anim.wrap_surfaces.map(s => {
             const geometry = wrapSurfaceGeometry(s);
             return geometry ? new THREE.Mesh(geometry, this.materials.wrap) : null;
         });
@@ -196,9 +191,8 @@ class Viewer {
         this.muscleVisible = null;
         $("muscleFilter").value = "";
 
-        // Per-frame overlays (arrows, targets, beams)
-        this.overlay = new THREE.Group();
-        world.add(this.overlay);
+        this.forces = new THREE.Group();
+        world.add(this.forces);
 
         this.scene.add(world);
         this.applyVisibility();
@@ -228,10 +222,10 @@ class Viewer {
             place(obj, X);
             obj.material = X[7] > 0 ? this.materials.contact : this.materials.collider;
         });
-        (frame.wrap_surfaces || []).forEach((X, i) => this.wrapObjects[i] && place(this.wrapObjects[i], X));
+        frame.wrap_surfaces.forEach((X, i) => this.wrapObjects[i] && place(this.wrapObjects[i], X));
         this.updateMuscles();
         this.pickPending = true;
-        this.updateOverlay(frame);
+        this.updateForces(frame.arrows);
 
         // Follow
         this.targets = {
@@ -272,84 +266,24 @@ class Viewer {
             $("drawTendons").checked);
     }
 
-    material(color) {
-        if (!this.colorMaterials.has(color)) this.colorMaterials.set(color, new THREE.MeshStandardMaterial({color}));
-        return this.colorMaterials.get(color);
-    }
+    updateForces(arrows) {
+        this.forces.clear();
+        if (!$("drawForces").checked) return;
+        for (const arrow of arrows) {
+            const dir = new THREE.Vector3(...arrow.direction);
+            const radius = 0.001 * Math.sqrt(dir.length());
+            const group = new THREE.Group();
+            group.position.set(...arrow.start);
+            group.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
 
-    arrow(start, dir, material, shaftRadius, headLength, headRadius) {
-        const group = new THREE.Group();
-        const length = dir.length();
-        group.position.copy(start);
-        group.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.clone().normalize());
-        const shaftLength = Math.max(0, length - headLength);
-        if (shaftLength > 0) {
-            const shaft = new THREE.Mesh(this.unit.cylinder, material);
-            shaft.scale.set(shaftRadius, shaftLength, shaftRadius);
-            group.add(shaft);
-        }
-        const head = new THREE.Mesh(this.unit.cone, material);
-        head.scale.set(headRadius, Math.min(headLength, length), headRadius);
-        head.position.y = shaftLength;
-        group.add(head);
-        group.traverse(o => o.castShadow = true);
-        return group;
-    }
-
-    updateOverlay(frame) {
-        this.overlay.traverse(obj => {
-            if (obj.isMesh && !Object.values(this.unit).includes(obj.geometry)) obj.geometry.dispose();
-        });
-        this.overlay.clear();
-
-        // Task arrows (e.g. commanded vs actual velocity), length in meters
-        const legend = new Map();
-        if ($("drawGuides").checked) {
-            for (const guide of frame.guides || []) {
-                const material = this.material(guide.color);
-                const dir = new THREE.Vector3(...guide.direction);
-                legend.set(guide.color, guide.label);
-                if (dir.length() < 0.12) {  // e.g. a standing command: a dot
-                    const dot = new THREE.Mesh(this.unit.sphere, material);
-                    dot.scale.setScalar(0.04);
-                    dot.position.set(...guide.start);
-                    this.overlay.add(dot);
-                } else {
-                    this.overlay.add(this.arrow(new THREE.Vector3(...guide.start), dir, material, 0.02, 0.12, 0.05));
-                }
-            }
-        }
-        const legendHtml = [...legend].map(([color, label]) =>
-            `<span style="color: #${color.toString(16).padStart(6, "0")}">&#9632; ${label}</span>`).join(" ");
-        if (legendHtml !== this.legendHtml) $("guideLegend").innerHTML = this.legendHtml = legendHtml;
-
-        // External forces: fixed length, thickness ~ sqrt(force)
-        if ($("drawForces").checked) {
-            for (const a of frame.arrows || []) {
-                const dir = new THREE.Vector3(...a.direction);
-                const force = dir.length();
-                if (force < 1e-9) continue;
-                const radius = 0.001 * Math.sqrt(force);
-                dir.multiplyScalar((0.2 + 4 * radius) / force);
-                this.overlay.add(this.arrow(new THREE.Vector3(...a.start), dir, this.materials.force, radius, 4 * radius,
-                    2 * radius));
-            }
-        }
-
-        for (const t of frame.targets || []) {
-            const sphere = new THREE.Mesh(this.unit.sphere, t.active ? this.materials.targetActive : this.materials.target);
-            sphere.scale.setScalar(t.radius);
-            sphere.position.set(...t.pos);
-            sphere.castShadow = true;
-            this.overlay.add(sphere);
-        }
-
-        if ($("drawBeams").checked && frame.beam_points && frame.beam_points.length > 1) {
-            const points = frame.beam_points.map(p => new THREE.Vector3(...(p.pos || p)));
-            const tube = new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(points), 100, 0.01, 8),
-                this.materials.beam);
-            tube.castShadow = true;
-            this.overlay.add(tube);
+            const shaft = new THREE.Mesh(this.unit.cylinder, this.materials.force);
+            shaft.scale.set(radius, 0.2, radius);
+            const head = new THREE.Mesh(this.unit.cone, this.materials.force);
+            head.scale.set(2 * radius, 4 * radius, 2 * radius);
+            head.position.y = 0.2;
+            shaft.castShadow = head.castShadow = true;
+            group.add(shaft, head);
+            this.forces.add(group);
         }
     }
 
@@ -469,7 +403,7 @@ class Viewer {
         for (const id of ["drawVisuals", "drawMuscles", "drawWrap", "drawColliders", "drawShadows", "boneOpacity"]) {
             $(id).addEventListener("input", () => this.applyVisibility());
         }
-        for (const id of ["drawGuides", "drawForces", "drawBeams", "muscleColor", "muscleScale", "drawTendons"]) {
+        for (const id of ["drawForces", "muscleColor", "muscleScale", "drawTendons"]) {
             $(id).addEventListener("input", redraw);
         }
         $("muscleFilter").addEventListener("input", () => { this.applyMuscleFilter(); redraw(); });
@@ -580,11 +514,11 @@ class Viewer {
             const response = await fetch(url);
             if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
             const anim = await response.json();
+            if (anim.format !== "msk_animation") throw new Error("Expected an MSK animation");
             this.build(anim);
             $("currentTrajectory").textContent = label;
             const info = [`${anim.frames.length} frames at ${anim.fps.toFixed(0)} Hz`, `${anim.muscles.length} muscles`];
-            if (anim.wrap_surfaces?.length) info.push(`${anim.wrap_surfaces.length} wrap surfaces`);
-            if (anim.source_version === 1) info.push("old format: no wrapping, tendons estimated");
+            if (anim.wrap_surfaces.length) info.push(`${anim.wrap_surfaces.length} wrap surfaces`);
             $("trajectoryInfo").textContent = info.join(" · ");
             status.style.display = "none";
         } catch (err) {

@@ -1,6 +1,7 @@
 import math
 from collections import defaultdict
-from typing import Iterable, Literal
+from collections.abc import Iterable
+from typing import Literal
 
 import torch
 import torch.nn as nn
@@ -20,11 +21,7 @@ def make_optimizer(
         muon_ns_steps: int = 5,
         muon_adjust_lr_fn: Literal["original", "match_rms_adamw"] = "match_rms_adamw",
 ) -> optim.Optimizer:
-    """
-    AdamW over all parameters, or Muon for weight matrices and AdamW (same lr, betas, eps, weight decay) for the rest.
-    With muon_adjust_lr_fn="match_rms_adamw", Muon's learning rate is scaled to match AdamW's update size
-    With "original" the optax default is used
-    """
+    """ Use AdamW for all parameters or Muon for matrices and AdamW for the rest. """
     params = list(params.parameters() if isinstance(params, nn.Module) else params)
     if optimizer == "adamw":
         return optim.AdamW(params, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, fused=fused or None)
@@ -59,14 +56,7 @@ def _batched_newton_schulz(updates: torch.Tensor, coefficients: tuple[float, flo
 
 
 class MuonAdamW(optim.Optimizer):
-    """
-    Muon for 2D parameters (weight matrices) and AdamW for the others (biases, norms, ...), as one optimizer, so it
-    works with learning-rate schedulers, GradScaler and a single state dict.
-
-    The Muon update is torch.optim.Muon's (same results and state), computed in batches: the Newton-Schulz
-    orthogonalization runs once per group of same-shaped matrices instead of once per matrix. The AdamW update is
-    torch.optim.AdamW's (without amsgrad), with foreach ops.
-    """
+    """ Batch the Muon update by matrix shape and update biases and norms with AdamW. """
 
     def __init__(
             self,
@@ -106,7 +96,12 @@ class MuonAdamW(optim.Optimizer):
         for group in self.param_groups:
             params = [p for p in group["params"] if p.grad is not None]
             if params:
-                (self._muon_step if group["use_muon"] else self._adamw_step)(group, params)
+                if group["weight_decay"]:
+                    torch._foreach_mul_(params, 1 - group["lr"] * group["weight_decay"])
+                if group["use_muon"]:
+                    self._muon_step(group, params)
+                else:
+                    self._adamw_step(group, params)
         return loss
 
     def _muon_step(self, group: dict, params: list[torch.Tensor]) -> None:
@@ -115,7 +110,7 @@ class MuonAdamW(optim.Optimizer):
         for p in params:
             state = self.state[p]
             if "momentum_buffer" not in state:
-                state["momentum_buffer"] = torch.zeros_like(p, memory_format=torch.preserve_format)
+                state["momentum_buffer"] = torch.zeros_like(p)
             bufs.append(state["momentum_buffer"])
 
         momentum = group["momentum"]
@@ -123,9 +118,6 @@ class MuonAdamW(optim.Optimizer):
         updates = torch._foreach_lerp(grads, bufs, momentum) if group["nesterov"] else bufs
 
         lr = group["lr"]
-        if group["weight_decay"] != 0:
-            torch._foreach_mul_(params, 1 - lr * group["weight_decay"])
-
         # Orthogonalize each group of same-shaped matrices together
         by_shape = defaultdict(list)
         for i, p in enumerate(params):
@@ -148,8 +140,8 @@ class MuonAdamW(optim.Optimizer):
             state = self.state[p]
             if "step" not in state:
                 state["step"] = 0
-                state["exp_avg"] = torch.zeros_like(p, memory_format=torch.preserve_format)
-                state["exp_avg_sq"] = torch.zeros_like(p, memory_format=torch.preserve_format)
+                state["exp_avg"] = torch.zeros_like(p)
+                state["exp_avg_sq"] = torch.zeros_like(p)
             if isinstance(group["lr"], torch.Tensor):
                 # Keep bias correction live on every replay, including after loading an old checkpoint.
                 if not isinstance(state["step"], torch.Tensor) or state["step"].device != p.device:
@@ -162,8 +154,6 @@ class MuonAdamW(optim.Optimizer):
         step = self.state[params[0]]["step"]  # all parameters of a group step together
 
         lr, (beta1, beta2), eps = group["lr"], group["betas"], group["eps"]
-        if group["weight_decay"] != 0:
-            torch._foreach_mul_(params, 1 - lr * group["weight_decay"])
         torch._foreach_lerp_(exp_avgs, grads, 1 - beta1)
         torch._foreach_mul_(exp_avg_sqs, beta2)
         torch._foreach_addcmul_(exp_avg_sqs, grads, grads, value=1 - beta2)

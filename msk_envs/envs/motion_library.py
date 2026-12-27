@@ -33,6 +33,11 @@ def relative_rotation(a, b):
     return xyz * scale, xyz, w.abs()
 
 
+def root_tracking_failed(displacement, angle, max_distance):
+    """Compare pelvis translation (m) and orientation (rad) with the current reference."""
+    return (displacement[:, 1].abs() > 0.4) | (displacement.norm(dim=-1) > max_distance) | (angle > 1.0)
+
+
 def root_velocity(q, v):
     # Bolt stores [angular, linear] in world axes. DiffNeuSim uses the pelvis frame.
     rot = inverse(q[:, :4])
@@ -114,14 +119,9 @@ class MotionLibrary:
             errors[key] = delta.square().mean((1, 2))
             if key == "rpos":
                 site = delta.norm(dim=-1).mean(-1)
-        upright = 1 - 2 * (q[:, 0].square() + q[:, 2].square())
         failed = (
             (site > 1)
-            | (diff[:, :3].norm(dim=-1) > 1)
-            | (angle > 1)
-            | (q[:, 5] < 0.6)
-            | (q[:, 5] > 1.4)
-            | (upright < 0.5)
+            | root_tracking_failed(diff[:, :3], angle, max_distance=1.0)
             | (v.abs().amax(-1) > 60)
         )
         terms = {"rew_" + k: torch.exp(-beta * errors[k]) for k, (_, beta) in TERMS.items()}

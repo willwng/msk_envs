@@ -1,14 +1,13 @@
 """
-Muscle paths and wrapping surfaces for the viewers, as Bolt's own renderer draws them (bolt/render/renderer.py):
+Muscle paths and wrapping surfaces for the viewers:
 - wrapping (Scholz2015GeometryPath) muscles follow polylines sampled over their obstacles
 - inactive conditional path points are skipped
 
-Every muscle keeps the same number of points in every frame (so the viewers can keep fixed buffers): inactive
-conditional points collapse onto the previous active point, as obstacles that are not in contact collapse in
-Bolt's wrap sampler.
+Every muscle keeps the same number of points in every frame so the viewers can keep fixed buffers. Inactive
+conditional points collapse onto the previous active point
 
 Function-based paths have no geometry, so for models that use them the paths are taken from a copy of the model
-loaded with geometry paths, posed like the simulated one. That copy is only used here, so the simulation is unchanged.
+loaded with geometry paths, posed like the simulated one
 """
 import dataclasses
 

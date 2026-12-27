@@ -1,14 +1,5 @@
-"""
-Web viewer for recorded trajectories (http://localhost:8000):
-
-    python dashboard/dashboard.py [--traj-dir dashboard/trajectories] [--geometry-dir <bolt geometry>] [--port 8000]
-
-Trajectories are read from --traj-dir, which training writes to (one subdirectory per experiment). Meshes are served
-from bolt's geometry directory, or --geometry-dir when bolt is not installed. The page (js/viewer.js) fetches a
-trajectory from /api/trajectory and plays it back in the browser.
-"""
+""" View runs/<experiment>/trajectories or a standalone collection supplied with --traj-dir. """
 import argparse
-import gzip
 import importlib.util
 import json
 import re
@@ -17,13 +8,10 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import HTTPException
-from fastapi.responses import Response
+from fastapi.responses import FileResponse
 from nicegui import ui, app
 
 DASHBOARD_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(DASHBOARD_DIR.parent))  # for msk_envs, when it is not installed
-
-from msk_envs.trajectory_io import dumps, is_current_format, load_animation  # noqa: E402
 
 
 def default_geometry_dir() -> str:
@@ -45,28 +33,38 @@ def default_geometry_dir() -> str:
 
 
 parser = argparse.ArgumentParser(description="MSK Dashboard")
-parser.add_argument("--traj-dir", type=str, default=str(DASHBOARD_DIR / "trajectories"),
-                    help="Trajectory directory (default: dashboard/trajectories)")
+source = parser.add_mutually_exclusive_group()
+source.add_argument("--runs-dir", type=Path, default=DASHBOARD_DIR.parent / "runs",
+                    help="Training runs directory (default: runs)")
+source.add_argument("--traj-dir", type=Path, help="Standalone trajectory directory")
 parser.add_argument("--geometry-dir", type=str, default=None,
                     help="Mesh directory (default: bolt's geometry directory)")
 parser.add_argument("--port", type=int, default=8000)
 args, _ = parser.parse_known_args()
-TRAJ_DIR = Path(args.traj_dir).resolve()
+RUNS_MODE = args.traj_dir is None
+ROOT = (args.runs_dir if RUNS_MODE else args.traj_dir).expanduser().resolve()
+DIR_LABEL = "Run" if RUNS_MODE else "Directory"
 GEOMETRY_DIR = args.geometry_dir or default_geometry_dir()
+
+
+def _is_trajectory(path: Path) -> bool:
+    if not path.name.endswith((".json", ".json.gz")) or path.name.startswith("frame_data_"):
+        return False
+    if not path.is_relative_to(ROOT) or not path.is_file():
+        return False
+    parts = path.relative_to(ROOT).parts
+    return not RUNS_MODE or (len(parts) == 3 and parts[1] == "trajectories")
 
 
 @app.get("/api/trajectory")
 def get_trajectory(path: str):
-    """ The trajectory at [path] (relative to the trajectory directory), as a gzipped version 2 animation """
-    file = (TRAJ_DIR / path).resolve()
-    if TRAJ_DIR not in file.parents or not file.is_file():
+    file = (ROOT / path).resolve()
+    if not _is_trajectory(file):
         raise HTTPException(status_code=404, detail=f"No trajectory {path}")
-    if file.name.endswith(".gz") and is_current_format(str(file)):
-        body = file.read_bytes()  # sent as is
-    else:
-        body = gzip.compress(dumps(load_animation(str(file))).encode(), compresslevel=3)  # older ones are converted
-    return Response(content=body, media_type="application/json",
-                    headers={"Content-Encoding": "gzip", "Cache-Control": "no-cache"})
+    headers = {"Cache-Control": "no-cache"}
+    if file.suffix == ".gz":
+        headers["Content-Encoding"] = "gzip"
+    return FileResponse(file, media_type="application/json", headers=headers)
 
 
 def _matches_dir_filter(dir_name: str, filter_text: str) -> bool:
@@ -76,30 +74,34 @@ def _matches_dir_filter(dir_name: str, filter_text: str) -> bool:
     return re.search(pattern, dir_name, re.IGNORECASE) is not None
 
 
-def _get_traj_files(base_path: Path) -> list[Path]:
-    """ .json and .json.gz files under [base_path], by directory, then by step number in the file name """
-    traj_files = list(base_path.rglob("*.json")) + list(base_path.rglob("*.json.gz"))
-
-    def sort_key(path: Path):
-        file_name = path.name.removesuffix(".gz").removesuffix(".json")
-        numbers = re.findall(r'\d+', file_name)
-        return str(path.parent), int(numbers[0]) if numbers else 0, file_name
-
-    return sorted(traj_files, key=sort_key)
+def _directories():
+    if not ROOT.is_dir():
+        return []
+    return sorted(d.name for d in ROOT.iterdir()
+                  if (d / "trajectories" if RUNS_MODE else d).is_dir())
 
 
-def _selected_base_path() -> Path:
-    return TRAJ_DIR / selected_traj_dir if selected_traj_dir else TRAJ_DIR
+def _get_traj_files(directory: str) -> list[Path]:
+    if RUNS_MODE:
+        runs = [directory] if directory else _directories()
+        files = (path for run in runs for path in (ROOT / run / "trajectories").glob("*.json*"))
+    else:
+        files = (ROOT / directory).rglob("*.json*")
+
+    def sort_key(path):
+        numbers = re.findall(r'\d+', path.name)
+        return path.parent, tuple(map(int, numbers)), path.name
+
+    return sorted((p for p in files if _is_trajectory(p.resolve())), key=sort_key)
 
 
 def locate_traj_dirs():
     traj_dir_options.clear()
-    dirs = sorted(d.name for d in TRAJ_DIR.iterdir() if d.is_dir()) if TRAJ_DIR.is_dir() else []
     filter_text = dir_filter_input.value.strip()
 
     with traj_dir_options:
         ui.item("All", on_click=lambda: select_traj_dir(""))
-        for dir_name in dirs:
+        for dir_name in _directories():
             if _matches_dir_filter(dir_name, filter_text):
                 ui.item(dir_name, on_click=lambda d=dir_name: select_traj_dir(d))
 
@@ -108,8 +110,8 @@ def select_traj_dir(dir_name: str):
     """ Select a trajectory directory, and show its latest trajectory """
     global selected_traj_dir
     selected_traj_dir = dir_name
-    traj_dir_label.set_text(f"Dir: {dir_name if dir_name else 'All'}")
-    traj_files = _get_traj_files(_selected_base_path())
+    traj_dir_label.set_text(f"{DIR_LABEL}: {dir_name or 'All'}")
+    traj_files = _get_traj_files(selected_traj_dir)
     if traj_files:
         send_viewer_trajectory(traj_files[-1])
 
@@ -117,14 +119,13 @@ def select_traj_dir(dir_name: str):
 def locate_trajectories():
     trajectory_options.clear()
     with trajectory_options:
-        for path in _get_traj_files(_selected_base_path()):
-            # With "All" selected, show the path relative to TRAJ_DIR
-            name = str(path.relative_to(TRAJ_DIR)) if selected_traj_dir == "" else path.name
+        for path in _get_traj_files(selected_traj_dir):
+            name = path.name if selected_traj_dir else str(path.relative_to(ROOT))
             ui.item(name, on_click=lambda p=path: send_viewer_trajectory(p))
 
 
 def send_viewer_trajectory(path: Path):
-    rel = str(path.resolve().relative_to(TRAJ_DIR))
+    rel = str(path.relative_to(ROOT))
     load_args = json.dumps([f"/api/trajectory?path={quote(rel)}", rel])
     ui.run_javascript(f"window.mskViewer ? window.mskViewer.load(...{load_args}) : (window.mskPendingLoad = {load_args})")
 
@@ -147,9 +148,6 @@ VIEWER_HTML = """
       <label><input type="checkbox" id="drawMuscles" checked> Muscles</label>
       <label><input type="checkbox" id="drawWrap"> Wrap surfaces <span id="wrapCount"></span></label>
       <label><input type="checkbox" id="drawColliders"> Contact geometry</label>
-      <label><input type="checkbox" id="drawBeams" checked> Beams</label>
-      <label><input type="checkbox" id="drawGuides" checked> Command arrows</label>
-      <div id="guideLegend"></div>
       <label><input type="checkbox" id="drawForces" checked> External forces</label>
       <label><input type="checkbox" id="drawShadows" checked> Shadows</label>
     </details>
@@ -221,10 +219,10 @@ selected_traj_dir = ""
 
 with ui.row().classes('w-full items-center gap-4 px-4 py-2 bg-white').style('border-bottom: 1px solid #ddd'):
     ui.label("MSK Dashboard").classes("text-xl font-bold")
-    dir_filter_input = ui.input(label="Filter dir", placeholder="e.g. exp*", on_change=locate_traj_dirs) \
+    dir_filter_input = ui.input(label=f"Filter {DIR_LABEL.lower()}", placeholder="e.g. exp*", on_change=locate_traj_dirs) \
         .props("dense").classes("w-40")
-    traj_dir_options = ui.dropdown_button("Traj Dir", auto_close=True, on_click=locate_traj_dirs).props("dense")
-    traj_dir_label = ui.label("Dir: All")
+    traj_dir_options = ui.dropdown_button(DIR_LABEL, auto_close=True, on_click=locate_traj_dirs).props("dense")
+    traj_dir_label = ui.label(f"{DIR_LABEL}: All")
     trajectory_options = ui.dropdown_button("Trajectories", auto_close=True, on_click=locate_trajectories) \
         .props("dense")
     with ui.column().classes("gap-0"):

@@ -1,6 +1,6 @@
 """
 Import a recorded trajectory into Blender as an animation: bones, muscles (tubes along their wrapped paths, colored by
-activation), contact geometry, muscle wrapping surfaces, targets, command arrows, the track, and a following camera.
+activation), contact geometry, muscle wrapping surfaces, the track, and a following camera.
 
 From the command line (runs headless and saves the scene; the muscles' point cache is written next to it):
 
@@ -46,14 +46,12 @@ for path in [SCRIPT_DIR, os.path.dirname(SCRIPT_DIR)]:  # this folder's modules,
         sys.path.append(path)
 
 # Blender keeps modules loaded between runs of a script; reload them so edits take effect
-import camera, colliders, material, muscle, options, scene, targets, track, util, visuals  # noqa: E401, E402
-import msk_envs.muscle_style, msk_envs.trajectory_io  # noqa: E401, E402
+import camera, colliders, material, muscle, options, scene, track, util, visuals  # noqa: E401, E402
+from msk_envs.record import io, muscle_style  # noqa: E402
 
-for module in [msk_envs.muscle_style, msk_envs.trajectory_io, util, material, options, scene, camera, track,
-               visuals, colliders, targets, muscle]:
+for module in [muscle_style, io, util, material, options, scene, camera, track,
+               visuals, colliders, muscle]:
     importlib.reload(module)
-
-from msk_envs.trajectory_io import load_animation  # noqa: E402
 
 
 def parse_args():
@@ -102,12 +100,11 @@ def select_frames(anim: dict, spec: str) -> dict:
 def main():
     args = parse_args()
     t0 = time.time()
-    anim = select_frames(load_animation(args.traj), args.frames)
+    anim = select_frames(io.load_animation(args.traj), args.frames)
     n_frames = len(anim["frames"])
     frames = np.arange(1, n_frames + 1, dtype=np.float64)  # Blender frames start at 1
     print(f"Loaded {args.traj}: {n_frames} frames at {anim['fps']:.1f} Hz, {len(anim['muscles'])} muscles, "
-          f"{len(anim.get('wrap_surfaces', []))} wrap surfaces"
-          + (" (old format: muscle paths through their points)" if anim.get("source_version") == 1 else ""))
+          f"{len(anim['wrap_surfaces'])} wrap surfaces")
 
     scene.reset_scene()
     visuals.clear_visual_cache()
@@ -152,9 +149,6 @@ def main():
         objs = colliders.build_wrap_surfaces(anim, root, util.collection("WrapSurfaces", model_col),
                                              material.create_wrap_material(), frames)
         print(f"Wrap surfaces: {len(objs)}")
-    overlay_col = util.collection("Overlays", model_col)
-    targets.build_targets(anim, root, overlay_col, frames)
-    targets.build_guides(anim, root, overlay_col, frames)
 
     sc.frame_set(1)
     print(f"Animation created with {n_frames} frames in {time.time() - t0:.1f} s")

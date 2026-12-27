@@ -1,11 +1,10 @@
+from collections.abc import Callable
+
 import torch
-import torch.nn as nn
-
 from tensordict import TensorDict
-from typing import Callable
 
 
-class SimpleReplayBuffer(nn.Module):
+class SimpleReplayBuffer:
     def __init__(
             self,
             n_env: int,
@@ -16,12 +15,8 @@ class SimpleReplayBuffer(nn.Module):
             gamma: float,
             device: torch.device
     ):
-        super().__init__()
-
         self.n_env = n_env
         self.buffer_size = buffer_size
-        self.n_obs = n_obs
-        self.n_act = n_act
         self.gamma = gamma
         if n_steps < 1:
             raise ValueError("n_steps must be positive")
@@ -38,21 +33,16 @@ class SimpleReplayBuffer(nn.Module):
         self._offsets = torch.arange(n_env, device=device).view(1, -1, 1) * buffer_size
 
     @torch.no_grad()
-    def extend(self, tensor_dict: TensorDict):
-        observations = tensor_dict["observations"]
-        actions = tensor_dict["actions"]
-        rewards = tensor_dict["next"]["rewards"]
-        dones = tensor_dict["next"]["dones"]
-        truncations = tensor_dict["next"]["truncations"]
-        next_observations = tensor_dict["next"]["observations"]
-
-        ptr = self.ptr % self.buffer_size
-        self.observations[:, ptr] = observations
-        self.actions[:, ptr] = actions
-        self.rewards[:, ptr] = rewards
-        self.dones[:, ptr] = dones
-        self.truncations[:, ptr] = truncations
-        self.next_observations[:, ptr] = next_observations
+    def add(self, obs, actions, next_obs, rewards, terminated, truncations, info):
+        terminated, truncations = terminated.bool(), truncations.bool()
+        dones = terminated | truncations
+        slot = self.ptr % self.buffer_size
+        self.observations[:, slot] = obs
+        self.actions[:, slot] = actions
+        self.rewards[:, slot] = rewards
+        self.dones[:, slot] = dones
+        self.truncations[:, slot] = truncations & ~terminated
+        self.next_observations[:, slot] = torch.where(dones[:, None], info["final_observation"], next_obs)
         self.ptr += 1
 
     @torch.no_grad()
@@ -101,51 +91,8 @@ class SimpleReplayBuffer(nn.Module):
             },
         }, batch_size=[indices.numel()])
 
-
-def collect_experience(
-        rb: SimpleReplayBuffer,
-        obs: torch.Tensor,
-        actions: torch.Tensor,
-        next_obs: torch.Tensor,
-        rewards: torch.Tensor,
-        terminated: torch.Tensor,
-        truncations: torch.Tensor,
-        info: dict,
-):
-    dones = (terminated + truncations).bool()
-
-    # Compute 'true' next_obs for saving
-    true_next_obs = torch.where(dones[:, None] > 0, info["final_observation"], next_obs)
-
-    transition = TensorDict(
-        {
-            "observations": obs,
-            "actions": torch.as_tensor(actions, device=rb.device, dtype=torch.float),
-            "next": {
-                "observations": true_next_obs,
-                "rewards": torch.as_tensor(rewards, device=rb.device, dtype=torch.float),
-                "truncations": (truncations.bool() & ~terminated.bool()).long(),
-                "dones": dones.long(),
-            },
-        },
-        batch_size=(rb.n_env,),
-        device=rb.device,
-    )
-    rb.extend(transition)
-    return
-
-
-def sample_and_prepare_batches(
-        rb: SimpleReplayBuffer,
-        obs_normalizer: Callable,
-        num_updates: int,
-        target_batch_size: int
-) -> list[TensorDict]:
-    """
-    Sample a large batch once and split it into smaller batches for each update.
-    This reduces sampling overhead by `num_updates` and normalization overhead by `num_updates`.
-    """
-    large_data = rb.sample(target_batch_size, num_updates)
-    large_data["observations"] = obs_normalizer(large_data["observations"])
-    large_data["next"]["observations"] = obs_normalizer(large_data["next"]["observations"])
-    return list(large_data.split(target_batch_size * rb.n_env))
+    def batches(self, batch_size: int, num_updates: int, normalize: Callable):
+        data = self.sample(batch_size, num_updates)
+        data["observations"] = normalize(data["observations"])
+        data["next"]["observations"] = normalize(data["next"]["observations"])
+        return data.split(batch_size * self.n_env)

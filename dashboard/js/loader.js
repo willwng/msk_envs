@@ -43,7 +43,7 @@ export function loadMeshGeometry(url) {
 // Rotates three's y-axis primitives (capsules, cylinders) onto z, the axis of Bolt's capsules and wrap cylinders
 const Y_TO_Z = new THREE.Matrix4().makeRotationX(Math.PI / 2);
 
-// A collider (bolt.GeomType, see msk_envs/trajectory_io.py), in its local frame; null for ones that aren't drawn.
+// A collider (bolt.GeomType, see msk_envs/record/io.py), in its local frame; null for ones that aren't drawn.
 // segments/rings: of spheres and cylinders; open: cylinders without caps
 export function colliderGeometry(geomType, size, {segments = 24, rings = 16, open = false} = {}) {
     switch (geomType) {

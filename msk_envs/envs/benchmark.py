@@ -1,13 +1,9 @@
 """
-Measure simulation speed for a task with random actions, and the spread of adaptive integrator steps per env step.
-
-    python scripts/benchmark_speed.py [--num-envs 4096] [--steps 20] [--histogram steps.png] \
+Measure simulation speed with random actions, and the spread of adaptive integrator steps per env step
+    python -m msk_envs.envs.benchmark [--num-envs 4096] [--steps 20] [--histogram steps.png] \
         <task> env-config:<model> [env options]
-
-Task arguments are the same as for training (see msk_envs/train/hyperparams.py).
 """
 import argparse
-import sys
 from time import perf_counter
 
 import torch
@@ -24,9 +20,7 @@ def main():
     parser.add_argument("--steps", type=int, default=20)
     parser.add_argument("--histogram", default="", help="Save a histogram of integrator steps to this image")
     cli, task_args = parser.parse_known_args()
-    sys.argv = [sys.argv[0]] + task_args  # the task CLI (and its env overrides) reads sys.argv
-
-    args = get_args()
+    args = get_args(task_args)
     pretty_print_base_args(args)
 
     has_cuda = torch.cuda.is_available()

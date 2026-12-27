@@ -406,116 +406,27 @@ def setup_track():
     stadium_col.objects.link(grass_obj)
     grass_obj.data.materials.append(mat_turf)
 
-    # ==============================================
-    # --- Billboard Ad with UVs ---
-    # ==============================================
-    def create_poster_material():
-        """Generates the material with an open slot for an image texture."""
-        mat_ad = bpy.data.materials.new(name="Stadium_Infield_Ad")
-        mat_ad.use_nodes = True
-        nodes = mat_ad.node_tree.nodes
-        links = mat_ad.node_tree.links
-        bsdf = nodes.get("Principled BSDF")
+    # Infield billboard
+    poster = bpy.data.materials.new(name="Stadium_Infield_Ad_Surface")
+    poster.use_nodes = True
+    nodes = poster.node_tree.nodes
+    bsdf = nodes.get("Principled BSDF")
+    bsdf.inputs["Roughness"].default_value = 1.0
+    texture = nodes.new(type="ShaderNodeTexImage")
+    texture.image = bpy.data.images.load(os.path.join(os.path.dirname(os.path.abspath(__file__)), "bolt.png"))
+    poster.node_tree.links.new(texture.outputs["Color"], bsdf.inputs["Base Color"])
 
-        # We'll set a subtle bezel color for the board's edge (mat_ad)
-        # The poster content will be a separate surface (mat_poster)
-        bsdf.inputs['Base Color'].default_value = (0.9, 0.9, 0.9, 1.0)
-
-        # --- Separate material for the actual poster surface with texture ---
-        mat_poster = bpy.data.materials.new(name="Stadium_Infield_Ad_Surface")
-        mat_poster.use_nodes = True
-        p_nodes = mat_poster.node_tree.nodes
-        p_links = mat_poster.node_tree.links
-        p_bsdf = p_nodes.get("Principled BSDF")
-
-        p_bsdf.inputs['Roughness'].default_value = 1.0
-
-        # --- Create and Link Image Texture Node (Where users add their image!) ---
-        tex_image = p_nodes.new(type="ShaderNodeTexImage")
-
-        # USER_ACTION: This is the slot where you can load your custom image texture!
-        tex_image.image = bpy.data.images.load(os.path.join(os.path.dirname(os.path.abspath(__file__)), "bolt.png"))
-
-        # Link image texture to base color
-        p_links.new(tex_image.outputs['Color'], p_bsdf.inputs['Base Color'])
-
-        # --- Create simple UV Mapping node so the unwrap displays properly ---
-        tex_coord = p_nodes.new(type="ShaderNodeTexCoord")
-        mapping = p_nodes.new(type="ShaderNodeMapping")
-        p_links.new(tex_coord.outputs['UV'], mapping.inputs['Vector'])
-        p_links.new(mapping.outputs['Vector'], tex_image.inputs['Vector'])
-
-        return mat_ad, mat_poster
-
-    def create_poster_ad_geometry(collection, mat_ad, mat_poster, finish_x, straight_length, inner_radius, lane_width):
-        """Generates a large billboard on the straight and unwraps for a poster."""
-
-        def shift_single_vert(v, straight_len, lane_w):
-            lane_4_yc_orig = -(36.5 + (3.5 * lane_w))
-            shift_y = -lane_4_yc_orig + 2.5
-            shift_x = (straight_len / 2) - half_w + 62.5
-
-            return (v[0] + shift_x, v[1] + shift_y, v[2])
-
-        # --- Set Dimensions using your exact ratio ---
-        img_width = 3472
-        img_height = 1389
-
-        # Set how tall you want the billboard to be in Blender meters.
-        # The width will automatically calculate to match your image's ratio!
-        target_height_m = 3.0
-        target_width_m = target_height_m * (img_width / img_height)
-
-        # Calculate half-width to center it on the X axis
-        half_w = target_width_m / 2.0
-
-        # Unshifted Y coordinate
-        target_y = -(36.5 - 0.2)
-
-        # Apply the mathematically correct width and height to the vertices
-        v_l_t = (-half_w, target_y, target_height_m)
-        v_l_b = (-half_w, target_y, 0.0)
-        v_r_b = (half_w, target_y, 0.0)
-        v_r_t = (half_w, target_y, target_height_m)
-
-        s_verts = [shift_single_vert(v, straight_length, lane_width) for v in [v_l_t, v_l_b, v_r_b, v_r_t]]
-
-        # --- 1. Create Mesh ---
-        bm = bmesh.new()
-        for v in s_verts:
-            bm.verts.new(v)
-
-        bm.verts.ensure_lookup_table()
-        bm.faces.new([bm.verts[0], bm.verts[3], bm.verts[2], bm.verts[1]])
-
-        mesh_ad = bpy.data.meshes.new("Infield_Ad_Mesh")
-        bm.to_mesh(mesh_ad)
-        bm.free()
-
-        # --- 2. UV Unwrap ---
-        bm = bmesh.new()
-        bm.from_mesh(mesh_ad)
-        uv_layer = bm.loops.layers.uv.new()
-
-        bm.faces.ensure_lookup_table()
-        face = bm.faces[0]
-
-        loops = list(face.loops)
-        loops[0][uv_layer].uv = (0, 1)
-        loops[1][uv_layer].uv = (1, 1)
-        loops[2][uv_layer].uv = (1, 0)
-        loops[3][uv_layer].uv = (0, 0)
-
-        bm.to_mesh(mesh_ad)
-        bm.free()
-
-        obj_ad = bpy.data.objects.new("Ad_Infield_Billboard", mesh_ad)
-        collection.objects.link(obj_ad)
-
-        obj_ad.data.materials.append(mat_poster)
-
-        return obj_ad
-
-    mat_ad_frame, mat_poster_surface = create_poster_material()
-    create_poster_ad_geometry(track_col, mat_ad_frame, mat_poster_surface,
-                              finish_x, straight_length, inner_radius, lane_width)
+    height = 3.0
+    width = height * 3472 / 1389
+    right = finish_x + 62.5
+    left = right - width
+    y = O_Y - inner_radius + 2.7
+    vertices = [(left, y, height), (left, y, 0), (right, y, 0), (right, y, height)]
+    mesh = bpy.data.meshes.new("Infield_Ad_Mesh")
+    mesh.from_pydata(vertices, [], [(0, 3, 2, 1)])
+    uv = mesh.uv_layers.new()
+    for loop, point in zip(uv.data, [(0, 1), (1, 1), (1, 0), (0, 0)]):
+        loop.uv = point
+    billboard = bpy.data.objects.new("Ad_Infield_Billboard", mesh)
+    track_col.objects.link(billboard)
+    mesh.materials.append(poster)

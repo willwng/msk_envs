@@ -1,7 +1,7 @@
 import torch
 
-from msk_envs.geometry import SIDE_IDX, FWD_IDX, build_axis, rotate_vec
-from msk_envs.envs.utils.rewards import joint_penalty, has_fallen
+from msk_envs.geometry import SIDE_IDX, FWD_IDX, build_axis
+from msk_envs.envs.utils.rewards import facing_direction, has_fallen, joint_penalty, mid_lane_reward
 from msk_envs.envs.utils.scene_settings import SceneSettings
 from .base import MSKEnv
 
@@ -58,17 +58,9 @@ class CurvedTrackEnv(MSKEnv):
         rel = (pos - self.curve_center)[:, [FWD_IDX, SIDE_IDX]]
         return torch.stack([rel[:, 0], self.curve_sign * rel[:, 1]], dim=1)
 
-    def _get_obs(self) -> torch.Tensor:
-        obs = torch.cat([
-            self.curve_sign.view(self.num_worlds, 1),  # +1 clockwise (turn right), -1 counterclockwise (turn left)
-            self._get_angle_progress().view(self.num_worlds, 1),
-            self.muscle_activations,
-            self.muscle_norm_fiber_lengths,
-            self.actuator_activations,
-            self.joint_positions,
-            self.joint_velocities,
-        ], dim=1)
-        return obs.detach().clone()
+    def observe(self, q, v, activations, fiber_lengths, motors) -> torch.Tensor:
+        return super().observe(q, v, activations, fiber_lengths, motors,
+                               prefix=(self.curve_sign[:, None], self._get_angle_progress()[:, None]))
 
     def _get_lane_deviation(self, body_pos) -> torch.Tensor:
         """ Calculates the deviation from center of lane for a body """
@@ -83,30 +75,12 @@ class CurvedTrackEnv(MSKEnv):
         return torch.stack([-radial_vec[:, 1], self.curve_sign * radial_vec[:, 0]], dim=1)
 
     def _compute_raw_reward_dict(self):
-        target_dir = self._get_target_dir()
-        lane_deviation = self._get_lane_deviation(self.root_pos)
-
-        # Velocity Reward: project actual 2D velocity onto the tangent target
-        root_vel_2d = self.body_lin_velocities[:, self.root_id][:, [FWD_IDX, SIDE_IDX]]
-        rew_vel = torch.sum(root_vel_2d * target_dir, dim=1)
-
-        rew_mid_lane = torch.exp(-2.5 * lane_deviation.pow(2))
-        rew_limit = joint_penalty(self.ufrc_limit, squared=False)
-
+        velocity = self.body_lin_velocities[:, self.root_id][:, [FWD_IDX, SIDE_IDX]]
         self.reward_dict = {
-            "rew_vel": rew_vel.detach(),
-            "rew_mid_lane": rew_mid_lane.detach(),
-            "rew_limit": rew_limit.detach(),
+            "rew_vel": (velocity * self._get_target_dir()).sum(dim=1),
+            "rew_mid_lane": mid_lane_reward(self._get_lane_deviation(self.root_pos)),
+            "rew_limit": joint_penalty(self.ufrc_limit),
         }
-
-    def _is_body_facing_direction(self, body_id):
-        target_dir = self._get_target_dir()
-        body_rot = self.body_rotations[:, body_id]
-        body_fwd = rotate_vec(body_rot, self.fwd_axis)
-        body_fwd_2d = body_fwd[:, [FWD_IDX, SIDE_IDX]]
-        body_fwd_2d = body_fwd_2d / (torch.norm(body_fwd_2d, dim=1, keepdim=True) + 1e-6)
-        facing_dot = torch.sum(body_fwd_2d * target_dir, dim=1)
-        return facing_dot >= self.cos_angle_threshold
 
     def _get_terminated(self):
         fallen = has_fallen(root_pos=self.root_pos, ground_rotation=self.ground_rotation)
@@ -118,8 +92,9 @@ class CurvedTrackEnv(MSKEnv):
             lane_deviation = self._get_lane_deviation(body_pos)
             toes_out |= (torch.abs(lane_deviation) > (self.lane_width / 2))
 
-        not_facing = ~self._is_body_facing_direction(self.root_id)
-        return (fallen | toes_out | not_facing).float().detach()
+        facing = facing_direction(self.body_rotations[:, self.root_id], self.fwd_axis, self._get_target_dir(),
+                                  self.cos_angle_threshold, eps=1e-6)
+        return (fallen | toes_out | ~facing).float()
 
     def _get_angle_progress(self):
         """ Angle (rad) run around the bend since the start, for either direction """

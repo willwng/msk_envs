@@ -1,9 +1,8 @@
-// How muscles are drawn: the same as msk_envs/muscle_style.py (used by Blender). Keep them in sync.
+// How muscles are drawn: the same as msk_envs/record/muscle_style.py (used by Blender). Keep them in sync.
 
 export const BELLY_RADIUS_PER_SQRT_N = 0.007 / Math.sqrt(1000.0);
 export const TENDON_RADIUS_RATIO = 0.3;
 export const MIN_TENDON_RADIUS = 0.0012;
-export const DEFAULT_TENDON_FRACTION = 0.3;
 export const BELLY_SHAPE_EXPONENT = 0.6;
 export const VOLUME_FACTOR_RANGE = [0.75, 1.35];
 
@@ -27,14 +26,13 @@ export function numRings(numPoints) {
 }
 
 export function tendonFraction(pathLength, tendonLength) {
-    if (!pathLength || tendonLength === undefined || tendonLength === null || pathLength <= 1e-6
-        || !isFinite(tendonLength)) return DEFAULT_TENDON_FRACTION;
+    if (pathLength <= 1e-6 || !Number.isFinite(tendonLength)) return 0;
     return clamp(tendonLength / pathLength, 0.02, 0.9);
 }
 
-export function bellyRadius(maxIsometricForce, scale = 1.0, fiberLength = null, optimalFiberLength = null) {
+export function bellyRadius(maxIsometricForce, scale, fiberLength, optimalFiberLength) {
     let radius = BELLY_RADIUS_PER_SQRT_N * Math.sqrt(Math.max(maxIsometricForce, 1.0)) * scale;
-    if (fiberLength && optimalFiberLength && fiberLength > 1e-6) {
+    if (fiberLength > 1e-6 && optimalFiberLength > 0) {
         radius *= clamp(Math.sqrt(optimalFiberLength / fiberLength), ...VOLUME_FACTOR_RANGE);
     }
     return radius;
@@ -78,10 +76,8 @@ export function valueColor(value, out = [0, 0, 0]) {
 // Per-muscle colormap value in a frame (its "muscles"): "activation", "excitation", or "force" (actuation / max
 // isometric force)
 export function muscleValues(muscles, frameMuscles, colorBy) {
-    const data = frameMuscles || {};
-    if (colorBy === "force") return muscles.map((m, i) => (data.actuation?.[i] || 0) / m.max_isometric_force);
-    const values = data[colorBy];
-    return values && values.length === muscles.length ? values : new Array(muscles.length).fill(0);
+    if (colorBy === "force") return muscles.map((m, i) => frameMuscles.actuation[i] / m.max_isometric_force);
+    return frameMuscles[colorBy];
 }
 
 export function colorGradientCss() {

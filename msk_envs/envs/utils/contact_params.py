@@ -1,7 +1,6 @@
-from dataclasses import dataclass
-
-import yaml
 import math
+from dataclasses import dataclass
+from msk_envs.envs.utils.file_loader import load_yaml
 
 
 @dataclass
@@ -15,12 +14,6 @@ class ContactParam:
     dynamic_friction: float
     viscous_friction: float
     transition_velocity: float
-
-
-def load_yaml(file_path):
-    with open(file_path, "r") as file:
-        data = yaml.safe_load(file)
-    return data
 
 
 def parse_contact_params(file_path: str) -> list[ContactParam]:

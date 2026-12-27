@@ -1,8 +1,8 @@
 from dataclasses import dataclass
 
 import torch
-import yaml
 
+from msk_envs.envs.utils.file_loader import load_yaml
 from msk_envs.geometry import UP_IDX, compute_ground_height
 
 
@@ -25,8 +25,7 @@ def parse_starting_pose(
     """ Parse starting pose from YAML file"""
     start_q, start_qv = [0.0] * num_qpos, [0.0] * num_dofs
 
-    with open(file_path, "r") as f:
-        data = yaml.safe_load(f)
+    data = load_yaml(file_path)
     for coord_name, values in data.items():
         if coord_name not in qpos_id_lookup:
             print(f"Warning: Coordinate '{coord_name}' not found in model's coordinates, skipping.")
@@ -50,22 +49,15 @@ def get_swap_left_right_data(
         dof_id_lookup: dict[str, int],
 ) -> list[SwapPair]:
     """ Returns all pairs of dofs/qpos that can be swapped under L/R symmetry """
-    all_coords = list(qpos_id_lookup.keys())
-    # remove all "_r" and "_l" suffixes to get unique qpos names
-    swappable_coords = [body_name[:-2] for body_name in all_coords if body_name.endswith(("_r", "_l"))]
-    swappable_coords = list(set(swappable_coords))
-
-    swap_data = []
-    for coord in swappable_coords:
-        swap_data.append(
-            SwapPair(
-                qpos_l=qpos_id_lookup[f"{coord}_l"],
-                qpos_r=qpos_id_lookup[f"{coord}_r"],
-                dof_l=dof_id_lookup[f"{coord}_l"],
-                dof_r=dof_id_lookup[f"{coord}_r"],
-            )
+    return [
+        SwapPair(
+            qpos_l=qpos_id_lookup[name],
+            qpos_r=qpos_id_lookup[name[:-2] + "_r"],
+            dof_l=dof_id_lookup[name],
+            dof_r=dof_id_lookup[name[:-2] + "_r"],
         )
-    return swap_data
+        for name in qpos_id_lookup if name.endswith("_l")
+    ]
 
 
 class StartingStateHelper:
@@ -85,49 +77,26 @@ class StartingStateHelper:
             default_activation: float,
             device: torch.device,
     ):
-        self.num_qpos = num_qpos
-        self.num_dofs = num_dofs
         self.num_muscles = num_muscles
         self.num_envs = num_envs
         self.device = device
-        # Noise settings
         self.apply_start_noise = apply_start_noise
         self.apply_swap_lr = apply_swap_lr
         self.q_noise = q_noise
         self.qv_noise = qv_noise
 
-        # Parse the initial given starting pose
-        q, qv = parse_starting_pose(
-            starting_pose_path, qpos_id_lookup, dof_id_lookup, self.num_qpos, self.num_dofs)
-        assert len(q) == self.num_qpos and len(qv) == self.num_dofs
-        q_torch = torch.tensor(q, dtype=torch.float32, device=device)
-        qv_torch = torch.tensor(qv, dtype=torch.float32, device=device)
-        self.start_pose_base = q_torch.unsqueeze(0)
-        self.start_velocity_base = qv_torch.unsqueeze(0)
-
-        # Collect the pairs of left/right coordinates that can be swapped
-        if self.apply_swap_lr:
-            self.swap_lr_data = get_swap_left_right_data(qpos_id_lookup, dof_id_lookup)
-        else:
-            self.swap_lr_data = []
-
-        # Allocate space for the starting pose for each env
-        self._start_pose = q_torch.unsqueeze(0).repeat(num_envs, 1)
-        self._start_velocity = qv_torch.unsqueeze(0).repeat(num_envs, 1)
-
-        # Starting muscle activations
+        q, qv = parse_starting_pose(starting_pose_path, qpos_id_lookup, dof_id_lookup, num_qpos, num_dofs)
+        self.start_pose_base = torch.tensor([q], dtype=torch.float32, device=device)
+        self.start_velocity_base = torch.tensor([qv], dtype=torch.float32, device=device)
+        self.swap_lr_data = get_swap_left_right_data(qpos_id_lookup, dof_id_lookup) if apply_swap_lr else []
+        self._start_pose = self.start_pose_base.repeat(num_envs, 1)
+        self._start_velocity = self.start_velocity_base.repeat(num_envs, 1)
         self.default_activation = default_activation
         if default_activation == -1.0:
-            self._start_activations = torch.rand((num_envs, self.num_muscles), device=device)
+            self._start_activations = torch.rand((num_envs, num_muscles), device=device)
         else:
-            self._start_activations = torch.ones(
-                (num_envs, self.num_muscles), device=device) * default_activation
-
-    def update_starting_pose(self, start_pose: torch.Tensor):
-        self.start_pose_base[:] = start_pose
-
-    def update_starting_velocity(self, start_velocity: torch.Tensor):
-        self.start_velocity_base[:] = start_velocity
+            self._start_activations = torch.full((num_envs, num_muscles), default_activation, device=device,
+                                                 dtype=torch.float32)
 
     def _apply_starting_pose_noise(self, q: torch.Tensor, qv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """ Apply noise to given starting pose (q) and velocity (qv) """
@@ -139,7 +108,6 @@ class StartingStateHelper:
     def _apply_swap_lr_noise(self, q: torch.Tensor, qv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """ Randomly swap left and right sides of starting pose (q) and velocity (qv) """
         if self.apply_swap_lr:
-            # Randomly choose to swap left and right
             swap_mask = (torch.rand(self.num_envs, device=self.device) > 0.5)
             q_old, qv_old = q.clone(), qv.clone()
             for swap_pair in self.swap_lr_data:
@@ -154,17 +122,13 @@ class StartingStateHelper:
 
     def create_new_starting_poses(self, reset_mask: torch.Tensor):
         """ Create a new starting pose and velocity for envs where reset_mask is 1 """
-        # Start with initial starting pose
         q = self.start_pose_base.repeat(self.num_envs, 1)
         qv = self.start_velocity_base.repeat(self.num_envs, 1)
-        # Apply noise/swaps
         q, qv = self._apply_starting_pose_noise(q=q, qv=qv)
         q, qv = self._apply_swap_lr_noise(q=q, qv=qv)
-        # Set the new starting pose
         self._start_pose[reset_mask, :] = q[reset_mask, :]
         self._start_velocity[reset_mask, :] = qv[reset_mask, :]
 
-        # Noise starting muscle activations
         if self.default_activation == -1.0:
             random_acts = torch.rand((self.num_envs, self.num_muscles), device=self.device)
             self._start_activations[reset_mask, :] = random_acts[reset_mask, :]

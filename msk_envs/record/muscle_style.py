@@ -1,8 +1,4 @@
-"""
-How the viewers draw muscles: a tube along the muscle's path, thin along the tendons at both ends and thicker along
-the fibers, with a color for its activation. Only needs numpy (Blender imports it).
-The dashboard has the same functions in dashboard/js/muscle_style.js: keep them in sync.
-"""
+""" Defines how viewers draw muscles """
 import numpy as np
 
 BELLY_RADIUS_PER_SQRT_N = 0.007 / np.sqrt(1000.0)
@@ -10,8 +6,6 @@ BELLY_RADIUS_PER_SQRT_N = 0.007 / np.sqrt(1000.0)
 TENDON_RADIUS_RATIO = 0.3
 """ Tendon radius, relative to the belly """
 MIN_TENDON_RADIUS = 0.0012
-DEFAULT_TENDON_FRACTION = 0.3
-""" Of the path length, when the recording has no fiber/tendon lengths """
 BELLY_SHAPE_EXPONENT = 0.6
 """ Belly radius ~ sin(pi u)^exponent along the fibers (u from 0 to 1): smaller is fuller """
 VOLUME_FACTOR_RANGE = (0.75, 1.35)
@@ -56,14 +50,14 @@ def resample_polyline(points: np.ndarray, n: int) -> tuple[np.ndarray, float]:
 
 
 def tendon_fraction(path_length, tendon_length) -> float:
-    if not path_length or tendon_length is None or path_length <= 1e-6 or not np.isfinite(tendon_length):
-        return DEFAULT_TENDON_FRACTION
+    if path_length <= 1e-6 or not np.isfinite(tendon_length):
+        return 0.0
     return float(np.clip(tendon_length / path_length, 0.02, 0.9))
 
 
-def belly_radius(max_isometric_force: float, scale: float = 1.0, fiber_length=None, optimal_fiber_length=None):
+def belly_radius(max_isometric_force: float, scale: float, fiber_length: float, optimal_fiber_length: float):
     radius = BELLY_RADIUS_PER_SQRT_N * np.sqrt(max(max_isometric_force, 1.0)) * scale
-    if fiber_length and optimal_fiber_length and fiber_length > 1e-6:
+    if fiber_length > 1e-6 and optimal_fiber_length > 0:
         radius *= float(np.clip(np.sqrt(optimal_fiber_length / fiber_length), *VOLUME_FACTOR_RANGE))
     return radius
 
@@ -79,16 +73,6 @@ def radius_profile(n: int, belly: float, tendon_frac: float) -> np.ndarray:
     tendon = tendon_radius(belly)
     w = np.clip((u - a) / max(b - a, 1e-6), 0.0, 1.0)
     return tendon + (max(belly, tendon) - tendon) * np.sin(np.pi * w) ** BELLY_SHAPE_EXPONENT
-
-
-def value_color(value: float) -> tuple[float, float, float]:
-    """ sRGB color for a value in [0, 1] (e.g. activation) """
-    value = float(np.clip(value, 0.0, 1.0))
-    for (u0, c0), (u1, c1) in zip(COLOR_STOPS[:-1], COLOR_STOPS[1:]):
-        if value <= u1:
-            t = (value - u0) / (u1 - u0)
-            return tuple(c0[k] + t * (c1[k] - c0[k]) for k in range(3))
-    return COLOR_STOPS[-1][1]
 
 
 def fiber_weight(radius: np.ndarray, belly: float) -> np.ndarray:
@@ -138,11 +122,10 @@ def split_at_tendons(points: np.ndarray, tendon_frac: float):
 
 def muscle_values(muscles: list[dict], frame_muscles: dict, color_by: str) -> np.ndarray:
     """
-    Per-muscle colormap value in a frame (frame["muscles"] of a version 2 animation): "activation", "excitation", or
+    Per-muscle colormap value in a frame (frame["muscles"]): "activation", "excitation", or
     "force" (actuation / max isometric force)
     """
     if color_by == "force":
         fmax = np.array([m["max_isometric_force"] for m in muscles])
-        return np.asarray(frame_muscles.get("actuation", np.zeros(len(muscles)))) / fmax
-    values = frame_muscles.get(color_by)
-    return np.asarray(values) if values is not None and len(values) == len(muscles) else np.zeros(len(muscles))
+        return np.asarray(frame_muscles["actuation"]) / fmax
+    return np.asarray(frame_muscles[color_by])

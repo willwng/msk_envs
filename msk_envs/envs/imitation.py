@@ -7,7 +7,7 @@ import torch
 import warp as wp
 
 from .lanes import SprintingEnv
-from .motion_library import TERMS, MotionLibrary
+from .motion_library import TERMS, MotionLibrary, relative_rotation, root_tracking_failed
 
 
 class Motion:
@@ -125,10 +125,7 @@ class ImitationEnv(SprintingEnv):
     def _modify_model(self):
         wp.to_torch(self.m.geom_transition_velocity).clamp_min_(0.01)
 
-    def _sample_start_and_reset_sim(self):
-        mask = self.reset_tensor[:, 0].bool()
-        if not mask.any():
-            return
+    def _sample_starting_state(self, mask: torch.Tensor) -> None:
         starts = self.start_frames
         if starts is None:
             starts = (
@@ -140,7 +137,6 @@ class ImitationEnv(SprintingEnv):
         self._apply_starting_state(mask)
         self.joint_positions[mask] = self.motion.qpos[self.frame[mask]]
         self.joint_velocities[mask] = self.motion.qvel[self.frame[mask]]
-        self.launch_sim_reset()
 
     def _pre_step(self):
         self.frame = (
@@ -152,38 +148,29 @@ class ImitationEnv(SprintingEnv):
     def at_end(self):
         return self.frame == (self.motion.ends[self.frame] if self.generalist else self.motion.last)
 
-    def _get_obs(self):
+    def observe(self, q, v, activations, fiber_lengths, motors) -> torch.Tensor:
         if self.generalist:
-            return self.motion.observe(
-                self.joint_positions, self.joint_velocities, self.muscle_norm_fiber_lengths, self.frame
-            )
-        return torch.cat((super()._get_obs(), self.motion.features(self.joint_positions, self.frame)), -1)
+            return self.motion.observe(q, v, fiber_lengths, self.frame)
+        return super().observe(q, v, activations, fiber_lengths, motors, suffix=(self.motion.features(q, self.frame),))
+
+    def tracking_rewards(self, q, v, poses, velocities):
+        if self.generalist:
+            terms, failed, position = self.motion.score(q, v, poses, velocities, self.frame)
+            return terms, failed, {"position": position}
+        errors = self.motion.errors(q, v, poses, self.frame)
+        return self.motion.rewards(errors), self.failure(q), errors
 
     def _compute_raw_reward_dict(self):
-        if self.generalist:
-            self.reward_dict, self.last_failure, position = self.motion.score(
-                self.joint_positions,
-                self.joint_velocities,
-                self.body_transforms,
-                self.body_velocities,
-                self.frame,
-            )
-            self.last_errors = {"position": position}
-            return
-        self.last_errors = self.motion.errors(
-            self.joint_positions, self.joint_velocities, self.body_transforms, self.frame
+        self.reward_dict, self.last_failure, self.last_errors = self.tracking_rewards(
+            self.joint_positions, self.joint_velocities, self.body_transforms, self.body_velocities
         )
-        self.reward_dict = self.motion.rewards(self.last_errors)
 
-    def failure(self, q, positions, rotations):
-        # The clip has no continuation value. The final frame earns its reward before reset.
-        drift = (q[:, 4:7] - self.motion.qpos[self.frame, 4:7]).norm(dim=-1)
-        return self.lane_terminated(positions, rotations) | (drift > 0.75)
+    def failure(self, q):
+        target = self.motion.qpos[self.frame]
+        angle = relative_rotation(target[:, :4], q[:, :4])[0].norm(dim=-1)
+        return root_tracking_failed(q[:, 4:7] - target[:, 4:7], angle, max_distance=0.75)
 
     def _get_terminated(self):
-        if not self.generalist:
-            self.last_failure = self.failure(self.joint_positions, self.body_positions, self.body_rotations)
-        self.last_failure = self.last_failure | self.integration_failed.bool()
         return (self.last_failure | self.at_end()).float()
 
     def _get_truncated(self):

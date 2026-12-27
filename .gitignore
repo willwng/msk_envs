@@ -34,8 +34,6 @@ dashboard/trajectories/**
 dashboard/data/
 
 # --- Simulation / analysis artifacts ---
-# Trajectories, frame dumps and analytics PDFs produced by LoggedSim / deploy.py.
-# These are outputs -- regenerate them, don't commit them.
 *.log
 *.pdf
 *.json.gz

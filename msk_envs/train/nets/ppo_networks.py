@@ -1,6 +1,5 @@
 import math
 
-import numpy as np
 import torch
 import torch.nn as nn
 from torch.distributions import Normal
@@ -15,23 +14,20 @@ def build_mlp(
         output_gain: float = 0.01,
         device: torch.device = None,
 ) -> nn.Sequential:
-    """
-    MLP of Linear -> (LayerNorm) -> activation blocks and a linear output. Weights are orthogonally initialized
-    (gain sqrt(2) for hidden layers, [output_gain] for the output) with zero biases.
-    """
+    """ Orthogonal hidden layers with a separate initialization gain for the output. """
     act_cls = getattr(nn, activation)
     layers: list[nn.Module] = []
-    dims = [input_dim, *hidden_dims]
-    for d_in, d_out in zip(dims[:-1], dims[1:]):
-        linear = nn.Linear(d_in, d_out, device=device)
-        nn.init.orthogonal_(linear.weight, gain=np.sqrt(2.0))
+    for width in hidden_dims:
+        linear = nn.Linear(input_dim, width, device=device)
+        nn.init.orthogonal_(linear.weight, gain=math.sqrt(2.0))
         nn.init.zeros_(linear.bias)
         layers.append(linear)
         if use_layer_norm:
-            layers.append(nn.LayerNorm(d_out, device=device))
+            layers.append(nn.LayerNorm(width, device=device))
         layers.append(act_cls())
+        input_dim = width
 
-    output = nn.Linear(dims[-1], output_dim, device=device)
+    output = nn.Linear(input_dim, output_dim, device=device)
     nn.init.orthogonal_(output.weight, gain=output_gain)
     nn.init.zeros_(output.bias)
     layers.append(output)
@@ -70,8 +66,6 @@ class PPOActor(nn.Module):
         super().__init__()
         self.bf16 = bf16
         self.actor = build_mlp(n_obs, hidden_dims, n_act, activation, use_layer_norm, output_gain=0.01, device=device)
-        # Initial mean action, one value or one per action (e.g. -0.8 starts muscles near rest: excitation
-        # (a + 1) / 2 = 0.1)
         with torch.no_grad():
             self.actor[-1].bias.copy_(torch.as_tensor(init_action_bias, dtype=torch.float32))
         log_std = torch.full((n_act,), math.log(init_std), device=device)
@@ -102,7 +96,7 @@ class PPOActor(nn.Module):
 
     def act_inference(self, obs: torch.Tensor) -> torch.Tensor:
         """ Sampled action, as used for evaluation """
-        return self.act(obs)[0]
+        return self.distribution(obs).sample()
 
 
 class PPOCritic(nn.Module):

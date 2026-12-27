@@ -56,6 +56,6 @@ def build_visuals(anim: dict, root, col, material, geometry_dir: str, frames: np
         if not mesh.materials:
             mesh.materials.append(material)
         obj = add_object(f"{mesh.name}_{k}", mesh, col, root)
-        animate_transforms(obj, frames, X[:, k], scale=visual.get("scale", (1, 1, 1)))
+        animate_transforms(obj, frames, X[:, k], scale=visual["scale"])
         objs.append(obj)
     return objs

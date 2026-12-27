@@ -45,7 +45,6 @@
     cursor: pointer;
 }
 #sidePanel button:hover, #playbar button:hover { background: #eee; }
-#guideLegend { padding-left: 20px; font-size: 12px; }
 .colorbar-row { display: flex; align-items: center; gap: 6px; padding-left: 20px; font-size: 11px; color: #666; }
 #colorBar { flex: 1; height: 8px; border-radius: 4px; }
 

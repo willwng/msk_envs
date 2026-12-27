@@ -8,60 +8,54 @@ RL environments built on top of the [Bolt](https://github.com/willwng/bolt) simu
   <img src="assets/animation.gif" width="700"/>
 </div>
 
-## Preqrequisites/Setup
+## Setup
 Requires installation of [Bolt](https://github.com/willwng/bolt) (instructions can be found in the README).
 
-Then install the required packages:
+Then, install this repo and its required packages:
 ```bash
 cd msk_envs
-pip install -r requirements.txt
+python -m pip install -e . -r requirements.txt
 ```
 
 ## Training
-We provide example training code based on [FastTD3](https://github.com/younggyoseo/FastTD3), [QFlex](https://github.com/LNSGroup/Qflex), 
-[SAC](https://github.com/amazon-far/holosoma/tree/main), and PPO (hyperparams based on [musclemimic](https://github.com/amathislab/musclemimic)).
+We provide example training code based on [FastTD3](https://github.com/younggyoseo/FastTD3),
+[SAC](https://github.com/amazon-far/holosoma/tree/main), PPO (hyperparams based on [musclemimic](https://github.com/amathislab/musclemimic)).
 
-To start a training run, use the corresponding config (found in [hyperparams](msk_envs/train/hyperparams.py)):
-
+Example of starting a training run (for sprint environment, using TD3):
 ```bash
-python -m msk_envs.train.train [sprint|vertical|...] --exp_prefix my_training_run --algo td3 env_config:sprinterexp
+python -m msk_envs.train sprint --algo td3 --exp-name sprint_td3 env-config:sprinterexp
 ```
 
 *Note that any additional `env-config.*` parameters must be set at the end*
 
-## Rollouts and analytics
-`scripts/rollout.py` records one episode (random actions, or a trained policy with `--checkpoint`) and saves its
-animation, frame data and analytics PDF. Task arguments are the same as for training:
+## Rollouts and visualization
+To record an animation, frame data, and a PDF containing analytics:
 ```bash
-python scripts/rollout.py --checkpoint models/<exp>/<exp>_<step>.pt sprint env-config:sprinter
+python -m msk_envs.record --checkpoint [checkpoint_path] sprint env-config:sprinterexp
 ```
 
-## Trajectory visualization
-We provide visualization tools as well as scripts to generate analytics of trajectories (as PDFs).
-### Dashboard (web-viewer)
+### Dashboard
+The dashboard lists experiments with a `trajectories/` directory under `runs/`.
+Recordings are made every several training steps.
+
 <div float="center">
   <img src="assets/webviewer.png" width="700"/>
 </div>
 
-During training, every `eval_freq` steps, the training script will save a 
-checkpoint (in `models`), an analytics PDF (in `models/frame_data`), 
-and a trajectory JSON (in `dashboard/trajectories/<experiment>`). 
-
-These trajectories can be visualized with the web-viewer at http://localhost:8000:
+Run the dashboard and open [localhost:8000](http://localhost:8000):
 ```bash
-python dashboard/dashboard.py
+python dashboard/dashboard.py --runs-dir [runs_dir]
 ```
-Use `--traj-dir` to view trajectories elsewhere (such as when using sshfs), 
-`--port` to serve on another port, and `--geometry-dir` to point at the `Geometry/` directory.
+Use `--geometry-dir` to specify the mesh directory.
 
 ### Blender
-We include scripts for importing trajectories as Blender animations. From the command line:
+We include scripts for importing trajectories as Blender animations:
 ```bash
-blender -b -P blender/blender_render.py -- --traj <trajectory.json.gz> --geometry <bolt>/data/geometry --save scene.blend
+blender -b -P blender/blender_render.py -- --traj rollouts/animation_0.json.gz --geometry ../bolt/data/geometry --save scene.blend
 ```
-Options: `--camera side|olympic|front` and `--no-track`. Alternatively, open `blender/blender_render.py` in Blender's
-Scripting tab, set `TRAJ_PATH` and `GEOMETRY_PATH` at the top, and run it.
 
+Use `--camera` to select the view and `--no-track` for a plain ground plane. Alternatively, open `blender/blender_render.py` in Blender's
+Scripting tab, set `TRAJ_PATH` and `GEOMETRY_PATH` at the top, and run it.
 
 ## License
 Several RL training scripts of this project are derived from third-party

@@ -1,7 +1,7 @@
 """ Materials (Cycles and EEVEE) """
 import bpy
 
-from msk_envs import muscle_style
+from msk_envs.record import muscle_style
 
 
 def srgb_to_linear(c: float) -> float:
@@ -117,14 +117,6 @@ def create_wrap_material():
     mat, bsdf = _new("WrapSurface")
     _set(bsdf, Base_Color=_linear((0.31, 0.69, 1.0)), Roughness=0.25)
     _transparent(mat, bsdf, 0.25)
-    return mat
-
-
-def create_color_material(name: str, rgb, alpha: float = 1.0, roughness: float = 0.6):
-    mat, bsdf = _new(name)
-    _set(bsdf, Base_Color=_linear(rgb), Roughness=roughness)
-    if alpha < 1.0:
-        _transparent(mat, bsdf, alpha)
     return mat
 
 

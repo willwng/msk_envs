@@ -1,13 +1,11 @@
 """
-Per-frame data. These dataclasses define the JSON formats written to disk:
+These dataclasses define the JSON formats written to disk:
 - frame data (FrameData.to_dict): everything below, used for analytics
-- animation (see animation.py): the subset needed by the dashboard and Blender, with to_anim_dict()
+- animation (see animation.py): the subset needed by the dashboard and Blender
 """
 from dataclasses import dataclass, field, fields, is_dataclass
-from typing import Optional
 
 from msk_envs.envs.utils.scene_settings import SceneSettings
-from msk_envs.trajectory_io import MUSCLE_FRAME_FIELDS
 
 
 def to_json_value(value):
@@ -29,12 +27,6 @@ class Serializable:
 
 
 @dataclass
-class PointData(Serializable):
-    name: str
-    pos: list[float]
-
-
-@dataclass
 class ColliderData(Serializable):
     name: str
     geom_type: int
@@ -51,11 +43,10 @@ class VisualData(Serializable):
     pos: list[float]
     rot: list[float]
     scale: list[float]
-    opacity: float = 1.0
 
 
 @dataclass
-class MuscleData(Serializable):
+class AnimationMuscle(Serializable):
     name: str
     points: list
     """ Path polyline, [n_points][3]: sampled over wrapping surfaces, with inactive conditional points collapsed onto
@@ -63,33 +54,27 @@ class MuscleData(Serializable):
 
     max_isometric_force: float
     optimal_fiber_length: float
-    tendon_slack_length: float
 
     activation: float
     excitation: float
 
     actuation: float
+    path_length: float
+    fiber_length: float
+    tendon_length: float
+
+
+@dataclass
+class MuscleData(AnimationMuscle):
+    tendon_slack_length: float
+    pennation_angle: float
     length_multiplier: float
     velocity_multiplier: float
     passive_multiplier: float
     damping_multiplier: float
-
-    path_length: float
     path_velocity: float
-    fiber_length: float
     fiber_velocity: float
-    tendon_length: float
-    pennation_angle: float
-
     moment_arm: list[float]
-    """ Per qpos """
-
-    ANIM_FIELDS = ("name", "max_isometric_force", "optimal_fiber_length", "tendon_slack_length") + MUSCLE_FRAME_FIELDS
-    """ The animation's muscle fields (trajectory_io), besides points """
-
-    def to_anim_dict(self) -> dict:
-        # points are already lists of [x, y, z] (frame_parser.parse_muscle_data)
-        return {"points": self.points} | {name: to_json_value(getattr(self, name)) for name in self.ANIM_FIELDS}
 
 
 @dataclass
@@ -115,7 +100,7 @@ class KineticData(Serializable):
 class NamedValue(Serializable):
     name: str
     value: float
-    limits: Optional[tuple[float, float]] = None
+    limits: tuple[float, float] | None = None
 
     def to_dict(self) -> dict:
         ret = {"name": self.name, "value": self.value}
@@ -173,28 +158,23 @@ class WrapSurfaceData(Serializable):
 
 
 @dataclass
-class TargetData(Serializable):
-    pos: list[float]
-    rot: list[float]
-    radius: float
-    active: bool
-
-
-@dataclass
-class FrameData(Serializable):
+class AnimationFrame(Serializable):
     time: float
     visuals: list[VisualData]
     colliders: list[ColliderData]
+    muscles: list[AnimationMuscle]
+    kinetic_data: KineticData
+    arrows: list[Arrow]
+    scene_settings: SceneSettings
+    wrap_surfaces: list[WrapSurfaceData] = field(default_factory=list)
+
+
+@dataclass(kw_only=True)
+class FrameData(AnimationFrame):
+    muscles: list[MuscleData]
     joint_angles: list[NamedValue]
     joint_velocities: list[NamedValue]
     joint_moments: list[JointMoment]
     joint_muscle_breakdown: list[JointMuscleBreakdown]
     body_forces: list[BodyForces]
-    muscles: list[MuscleData]
     actuators: list[ActuatorData]
-    kinetic_data: KineticData
-    arrows: list[Arrow]
-    targets: list[TargetData]
-    beam_points: list[PointData]
-    scene_settings: SceneSettings
-    wrap_surfaces: list[WrapSurfaceData] = field(default_factory=list)

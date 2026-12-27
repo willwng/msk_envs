@@ -1,11 +1,10 @@
 import os
 from dataclasses import dataclass, field, fields
 from enum import Enum
-from typing import Union
+from typing import Annotated, Union
 
 import bolt
 import tyro
-from typing_extensions import Annotated
 
 MODELS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "msk_models")
 """ Model file paths in EnvConfig are relative to this directory (absolute paths are used as-is) """

@@ -1,11 +1,9 @@
 loguru
-pyvista
-rich
-scipy
+matplotlib
+PyYAML
 tensorboard
 tensordict
 tqdm
 tyro
-vtk
 wandb
 nicegui==2.22.2

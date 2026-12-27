@@ -115,12 +115,12 @@ export class MuscleTubes {
     // per-muscle flags (or null for all); tendons: false to draw the whole path as fibers (belly), in the value color
     update(frame, values, scale, visible, tendons = true) {
         const pts = frame.muscle_points;
-        const data = frame.muscles || {};
+        const data = frame.muscles;
         for (let i = 0; i < this.muscles.length; i++) {
             const m = this.muscles[i];
             const hidden = visible && !visible[i];
-            const tendonFrac = tendons ? tendonFraction(data.path_length?.[i], data.tendon_length?.[i]) : 0;
-            const belly = bellyRadius(m.max_isometric_force, scale, data.fiber_length?.[i], m.optimal_fiber_length);
+            const tendonFrac = tendons ? tendonFraction(data.path_length[i], data.tendon_length[i]) : 0;
+            const belly = bellyRadius(m.max_isometric_force, scale, data.fiber_length[i], m.optimal_fiber_length);
             linearValueColor(values[i], this.color);
             this.buildTube(i, pts, 3 * this.pointAdr[i], m.num_points, hidden ? 0 : belly, tendonFrac, tendons);
         }
@@ -207,7 +207,7 @@ class SegmentMuscles {
     // value color, or the tendon color along the tendons (with tendons), first whether it is the muscle's first
     forEachSegment(frame, values, visible, tendons, add) {
         const pts = frame.muscle_points;
-        const data = frame.muscles || {};
+        const data = frame.muscles;
         const cum = this.cum;
         for (let i = 0; i < this.muscles.length; i++) {
             if (visible && !visible[i]) continue;
@@ -215,7 +215,7 @@ class SegmentMuscles {
             const length = arcLengths(pts, start, n, cum);
             if (!(length > 1e-6)) continue;
             linearValueColor(values[i], this.color);
-            const frac = tendonFraction(data.path_length?.[i], data.tendon_length?.[i]);
+            const frac = tendonFraction(data.path_length[i], data.tendon_length[i]);
             const cut0 = length * frac / 2, cut1 = length * (1 - frac / 2);  // tendon | fibers | tendon
             let first = true;
             for (let k = 0; k < n - 1; k++) {

@@ -1,4 +1,3 @@
-import time
 from typing import TYPE_CHECKING
 
 import torch
@@ -6,13 +5,16 @@ import torch.nn as nn
 import tqdm
 from loguru import logger
 
-from msk_envs.train.common import RunPaths, evaluate_policy, make_logging_helper, module_state, save_checkpoint
+from msk_envs.train.checkpoint import cpu_state, module_state, save_checkpoint
+from msk_envs.train.common import mark_step, raw_reward_means
+from msk_envs.train.evaluation import evaluate_policy, evaluation_rng
+from msk_envs.train.logging import TensorAverageMeterDict, make_logging_helper
 from msk_envs.train.nets.normalizers import EmpiricalNormalization, RewardNormalizer
 from msk_envs.train.nets.optimizer import make_optimizer
 from msk_envs.train.nets.ppo_networks import PPOActor, PPOCritic
-from msk_envs.train.utils import TensorAverageMeterDict, cpu_state, mark_step
+from msk_envs.train.run_paths import RunPaths
+
 from .config import PPOConfig
-from .evaluation import evaluation_rng, score_policy
 from .rollout_storage import RolloutStorage
 
 if TYPE_CHECKING:
@@ -20,6 +22,7 @@ if TYPE_CHECKING:
 
 
 class PPOTrainer:
+    algo = "ppo"
 
     def __init__(self, cfg: PPOConfig, envs: "MSKEnv", eval_envs: "MSKEnv", paths: RunPaths, device: torch.device):
         self.cfg = cfg
@@ -28,37 +31,20 @@ class PPOTrainer:
         self.paths = paths
         self.device = device
 
-        self.logging_helper = make_logging_helper(
-            paths, device, num_envs=cfg.num_envs,
-            # samples collected between two logging calls
-            num_steps_per_log=cfg.num_steps_per_env * cfg.logging_interval,
-            num_learning_iterations=cfg.num_learning_iterations)
+        self.logging_helper = make_logging_helper(paths, device, cfg.num_envs, cfg.num_learning_iterations)
         self.training_metrics = TensorAverageMeterDict()
 
-        n_obs = envs.num_obs()
-        n_act = envs.num_actions()
-
+        n_obs, n_act = envs.num_obs(), envs.num_actions()
+        action_bias = torch.zeros(n_act, device=device)
+        action_bias[:envs.num_muscles] = cfg.init_action_bias
+        network = dict(n_obs=n_obs, activation=cfg.activation, bf16=cfg.bf16,
+                       use_layer_norm=cfg.use_layer_norm, device=device)
         self.actor = PPOActor(
-            n_obs=n_obs,
-            n_act=n_act,
-            hidden_dims=cfg.actor_hidden_dims,
-            init_std=cfg.init_std,
-            learnable_std=cfg.learnable_std,
-            activation=cfg.activation,
-            bf16=cfg.bf16,
-            use_layer_norm=cfg.use_layer_norm,
-            device=device,
-            init_action_bias=self._muscle_action_bias(envs, n_act, cfg.init_action_bias, device),
+            **network, n_act=n_act, hidden_dims=cfg.actor_hidden_dims, init_std=cfg.init_std,
+            learnable_std=cfg.learnable_std, init_action_bias=action_bias,
         )
-        self.critic = PPOCritic(
-            n_obs=n_obs,
-            hidden_dims=cfg.critic_hidden_dims,
-            activation=cfg.activation,
-            bf16=cfg.bf16,
-            use_layer_norm=cfg.use_layer_norm,
-            device=device,
-        )
-        # Separate actor and critic optimizers: Muon for the weight matrices and AdamW for the rest, or AdamW for all
+        self.critic = PPOCritic(**network, hidden_dims=cfg.critic_hidden_dims)
+
         optimizer_kwargs = dict(
             lr=cfg.learning_rate, betas=tuple(cfg.adam_betas), weight_decay=cfg.weight_decay,
             optimizer=cfg.optimizer, eps=cfg.adam_eps, fused=device.type == "cuda", muon_momentum=cfg.muon_momentum,
@@ -68,20 +54,14 @@ class PPOTrainer:
         self.critic_optimizer = make_optimizer(self.critic, **optimizer_kwargs)
         self.lr = cfg.learning_rate
 
-        # Obs and reward normalizers
-        self.obs_normalizer = EmpiricalNormalization(shape=n_obs, device=device, eps=cfg.obs_norm_eps) \
-            if cfg.obs_normalization else nn.Identity()
-        self.reward_normalizer = RewardNormalizer(gamma=cfg.gamma, device=device, g_max=cfg.reward_norm_g_max) \
-            if cfg.reward_normalization else None
+        self.obs_normalizer = nn.Identity()
+        if cfg.obs_normalization:
+            self.obs_normalizer = EmpiricalNormalization(n_obs, device, eps=cfg.obs_norm_eps)
+        self.reward_normalizer = None
+        if cfg.reward_normalization:
+            self.reward_normalizer = RewardNormalizer(gamma=cfg.gamma, device=device, g_max=cfg.reward_norm_g_max)
 
-        self.storage = RolloutStorage(
-            num_envs=cfg.num_envs,
-            num_steps=cfg.num_steps_per_env,
-            n_obs=n_obs,
-            n_act=n_act,
-            device=device,
-        )
-
+        self.storage = RolloutStorage(cfg.num_envs, cfg.num_steps_per_env, n_obs, n_act, device)
         self.use_cuda_graph = (cfg.cuda_graph and device.type == "cuda"
                                and self.storage.num_steps * self.storage.num_envs % cfg.num_mini_batches == 0)
         self._reset_update_graph()
@@ -173,8 +153,6 @@ class PPOTrainer:
         return self._graph_metrics
 
     def _update(self, data):
-        # Each minibatch consumes its own forward/backward graph. Clear the previous
-        # gradients before replay so the graph can reuse the same storage.
         if self.cfg.compile:
             mark_step()
         self.actor_optimizer.zero_grad(set_to_none=True)
@@ -207,20 +185,11 @@ class PPOTrainer:
                 group["lr"] = lr
 
     def adapt_learning_rate(self, mean_kl: float) -> None:
-        """ rsl_rl-style adaptive schedule: lower the learning rate when the minibatch KL is above twice the target,
-        raise it when below half """
         cfg = self.cfg
         if mean_kl > cfg.desired_kl * 2.0:
             self.set_learning_rate(max(cfg.min_learning_rate, self.lr / 1.5))
         elif 0.0 < mean_kl < cfg.desired_kl / 2.0:
             self.set_learning_rate(min(cfg.max_learning_rate, self.lr * 1.5))
-
-    @staticmethod
-    def _muscle_action_bias(envs, n_act: int, bias: float, device) -> torch.Tensor:
-        """ [bias] for the muscles' actions (the first num_muscles), 0 (rest) for the other actuators """
-        biases = torch.zeros(n_act, device=device)
-        biases[:envs.num_muscles] = bias
-        return biases
 
     def evaluate(self, *, record: bool = False) -> tuple[float, float]:
         def policy(obs):
@@ -228,24 +197,12 @@ class PPOTrainer:
 
         was_training = self.actor.training
         self.actor.eval()
-        started = time.perf_counter()
         try:
             with evaluation_rng(self.device, self.cfg.eval_seed):
-                if record:
-                    return evaluate_policy(self.eval_envs, policy, self.paths, self.global_step, self.device,
-                                           delta_t_log=1.0 / self.cfg.record_fps,
-                                           analytics=self.cfg.record_analytics)
-                metrics = score_policy(self.eval_envs, policy)
-                for name, value in metrics.items():
-                    self.logging_helper.writer.add_scalar(f"Eval/{name}", value, self.global_step)
-                logger.info(f"PPO evaluation step {self.global_step}: {metrics}")
-                return metrics["return"], metrics["length"]
+                return evaluate_policy(self.eval_envs, policy, self.cfg, self.paths, self.global_step, self.device,
+                                       self.logging_helper.writer, record=record)
         finally:
             self.actor.train(was_training)
-            name = "record" if record else "score"
-            elapsed = time.perf_counter() - started
-            self.logging_helper.writer.add_scalar(f"Eval/{name}_seconds", elapsed, self.global_step)
-            logger.info(f"PPO {name} step {self.global_step} took {elapsed:.3f}s")
 
     def _optimizer_state(self, optimizer):
         # Keep graph-only parameters out of portable checkpoints.
@@ -262,6 +219,7 @@ class PPOTrainer:
 
     def save(self, path: str) -> None:
         state = {
+            "algo": self.algo,
             "actor_state_dict": module_state(self.actor),
             "critic_state_dict": module_state(self.critic),
             "obs_normalizer_state": module_state(self.obs_normalizer),
@@ -291,93 +249,91 @@ class PPOTrainer:
                 logger.warning("Checkpoint has no reward normalizer state; reward scaling restarts from scratch")
         return checkpoint.get("global_step", -1) + 1  # saved after the update
 
+    @torch.no_grad()
+    def collect_rollout(self, obs, prev_dones, log):
+        cfg = self.cfg
+        self.actor.eval()
+        self.storage.clear()
+        reward_sum = 0.0
+        for _ in range(cfg.num_steps_per_env):
+            x = self.normalize(obs, update=True)
+            actions, log_probs, mu, sigma = self.actor.act(x)
+            values = self.critic(x)
+            obs, rewards, terminated, truncated, info = self.envs.step(actions)
+            terminated, truncated = terminated.bool(), truncated.bool()
+            dones = terminated | truncated
+
+            train_rewards = rewards
+            if self.reward_normalizer is not None:
+                self.reward_normalizer.update_stats(rewards, prev_dones)
+                prev_dones = dones.float()
+                train_rewards = self.reward_normalizer(rewards)
+
+            if cfg.bootstrap_truncations:
+                timeouts = truncated & ~terminated
+                if timeouts.any():
+                    idx = timeouts.nonzero(as_tuple=True)[0]
+                    final_obs = self.normalize(info["final_observation"][idx], update=False)
+                    train_rewards = train_rewards.index_add(0, idx, cfg.gamma * self.critic(final_obs))
+
+            self.storage.add(x, actions, train_rewards, dones, values, log_probs, mu, sigma)
+            self.logging_helper.update_episode_stats(rewards, dones)
+            if log:
+                reward_sum += rewards.mean()
+
+        last_values = self.critic(self.normalize(obs, update=False))
+        self.storage.compute_returns(last_values, cfg.gamma, cfg.lam)
+        raw_rewards = raw_reward_means(info) if log else None
+        return obs, prev_dones, reward_sum, raw_rewards
+
+    def learn(self):
+        cfg = self.cfg
+        self.actor.train()
+        for data in self.storage.mini_batch_generator(cfg.num_mini_batches, cfg.num_learning_epochs):
+            metrics = self.update(data)
+            if cfg.schedule == "adaptive":
+                self.adapt_learning_rate(metrics["kl"].item())
+            self.training_metrics.add(metrics)
+
+    def log_metrics(self, reward_sum, raw_rewards, lr):
+        metrics = self.training_metrics.get_metrics_and_clear()
+        metrics.update(
+            env_rewards=(reward_sum / self.cfg.num_steps_per_env).item(),
+            train_rewards=self.storage.rewards.mean().item(),
+            learning_rate=lr,
+            action_std=self.actor.log_std.exp().mean().item(),
+        )
+        self.logging_helper.post_epoch_logging(
+            it=self.global_step, loss_dict=metrics,
+            extra_log_dicts={"raw_rewards": raw_rewards, "additional_metrics": self.envs.additional_metrics()},
+        )
+
     def train(self) -> None:
-        cfg, envs, storage = self.cfg, self.envs, self.storage
+        cfg = self.cfg
         if cfg.checkpoint_path:
             self.global_step = self.load_checkpoint(cfg.checkpoint_path)
 
-        obs = envs.reset()
-        prev_dones = torch.zeros(envs.num_worlds, device=self.device)
-        pbar = tqdm.tqdm(total=cfg.num_learning_iterations, initial=self.global_step)
-        while self.global_step < cfg.num_learning_iterations:
-            if cfg.schedule == "linear":  # decays to min_lr_ratio * learning_rate at the end of training
-                frac = max(0.0, 1.0 - self.global_step / cfg.num_learning_iterations)
-                self.set_learning_rate(cfg.learning_rate * (cfg.min_lr_ratio + (1.0 - cfg.min_lr_ratio) * frac))
+        obs = self.envs.reset()
+        prev_dones = torch.zeros(self.envs.num_worlds, device=self.device)
+        steps = range(self.global_step, cfg.num_learning_iterations)
+        for step in tqdm.tqdm(steps, initial=self.global_step, total=cfg.num_learning_iterations):
+            if cfg.schedule == "linear":
+                fraction = 1.0 - step / cfg.num_learning_iterations
+                self.set_learning_rate(cfg.learning_rate * (cfg.min_lr_ratio + (1 - cfg.min_lr_ratio) * fraction))
 
-            # Rollout collection
-            storage.clear()
-            raw_reward_sum = torch.zeros((), device=self.device)
+            log = step > 0 and step % cfg.logging_interval == 0
+            lr = self.lr
             with self.logging_helper.record_collection_time():
-                self.actor.eval()
-                for _ in range(cfg.num_steps_per_env):
-                    with torch.no_grad():
-                        norm_obs = self.normalize(obs, update=True)  # updates running stats while training
-                        actions, log_probs, mu, sigma = self.actor.act(norm_obs)
-                        values = self.critic(norm_obs)
-
-                    next_obs, rewards, terminated, truncations, info = envs.step(actions)
-                    dones = (terminated + truncations).bool()
-                    with torch.no_grad():
-                        train_rewards = rewards
-                        if self.reward_normalizer is not None:
-                            self.reward_normalizer.update_stats(rewards, prev_dones)
-                            prev_dones = dones.float()
-                            train_rewards = self.reward_normalizer(rewards)
-
-                        # Time-limit truncation is not a true terminal: bootstrap from the pre-reset obs
-                        if cfg.bootstrap_truncations:
-                            timeouts = truncations.bool() & ~terminated.bool()
-                            if timeouts.any():
-                                idx = timeouts.nonzero(as_tuple=True)[0]
-                                final_obs = self.normalize(info["final_observation"][idx], update=False)
-                                train_rewards = train_rewards.index_add(0, idx, cfg.gamma * self.critic(final_obs))
-
-                    storage.add(obs=norm_obs, actions=actions, rewards=train_rewards, dones=dones,
-                                values=values, log_probs=log_probs, mus=mu, sigmas=sigma)
-                    self.logging_helper.update_episode_stats(rewards, dones)
-                    raw_reward_sum += rewards.mean()
-                    obs = next_obs
-
-                # Bootstrap value for the final state, then GAE
-                with torch.no_grad():
-                    last_values = self.critic(self.normalize(obs, update=False))
-                storage.compute_returns(last_values, gamma=cfg.gamma, lam=cfg.lam)
-                raw_rewards_dict = {f"{name}_raw": t.mean() for name, t in info["raw_rewards"].items()}
-
-            # Learning
-            self.actor.train()
-            lr_used = self.lr
+                obs, prev_dones, reward_sum, raw_rewards = self.collect_rollout(obs, prev_dones, log)
             with self.logging_helper.record_learn_time():
-                for data in storage.mini_batch_generator(num_mini_batches=cfg.num_mini_batches,
-                                                         num_epochs=cfg.num_learning_epochs):
-                    metrics = self.update(data)
-                    if cfg.schedule == "adaptive":
-                        self.adapt_learning_rate(metrics["kl"].item())
-                    self.training_metrics.add(metrics)
+                self.learn()
 
-            step = self.global_step
-            if step % cfg.logging_interval == 0 and step > 0:
-                loss_metrics = self.training_metrics.get_metrics_and_clear()
-                loss_metrics["env_rewards"] = (raw_reward_sum / cfg.num_steps_per_env).item()
-                loss_metrics["learning_rate"] = lr_used
-                loss_metrics["action_std"] = self.actor.log_std.exp().mean().item()
-                # storage.rewards are normalized + bootstrapped; env_rewards above is the raw env reward
-                loss_metrics["train_rewards"] = storage.rewards.mean().item()
-                extra_log_dicts = {
-                    "raw_rewards": raw_rewards_dict,
-                    "additional_metrics": envs.additional_metrics(),
-                }
-                self.logging_helper.post_epoch_logging(it=step, loss_dict=loss_metrics,
-                                                       extra_log_dicts=extra_log_dicts)
-
-            if cfg.save_interval > 0 and step > 0 and step % cfg.save_interval == 0:
-                logger.info(f"Saving model at global step {step}")
+            if log:
+                self.log_metrics(reward_sum, raw_rewards, lr)
+            if step > 0 and cfg.save_interval > 0 and step % cfg.save_interval == 0:
                 self.save(self.paths.checkpoint(step))
-
-            if cfg.eval_freq > 0 and step > 0 and step % cfg.eval_freq == 0:
+            if step > 0 and cfg.eval_freq > 0 and step % cfg.eval_freq == 0:
                 self.evaluate()
-            if cfg.record_freq > 0 and step > 0 and step % cfg.record_freq == 0:
+            if step > 0 and cfg.record_freq > 0 and step % cfg.record_freq == 0:
                 self.evaluate(record=True)
-
-            self.global_step += 1
-            pbar.update(1)
+            self.global_step = step + 1

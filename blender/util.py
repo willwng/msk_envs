@@ -5,7 +5,7 @@ import struct
 import bpy
 import numpy as np
 
-from msk_envs.trajectory_io import continuous_quats
+from msk_envs.record.io import continuous_quats
 
 
 def vec_yup_zup(v):
@@ -26,15 +26,6 @@ def add_object(name: str, data, col, root, material=None):
     obj.parent = root
     if material is not None:
         obj.data.materials.append(material)
-    return obj
-
-
-def move_to(obj, col, root):
-    """ Move [obj] (e.g. made by a bpy.ops operator) into [col] only, parented to [root] """
-    for c in list(obj.users_collection):
-        c.objects.unlink(obj)
-    col.objects.link(obj)
-    obj.parent = root
     return obj
 
 

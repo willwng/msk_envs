@@ -7,11 +7,12 @@ According to worldathletics:
     The height of each hurdle in the men’s 110m hurdles is 106.7cm
 """
 
-import torch
 import bolt
+import torch
 import warp as wp
 
 from msk_envs.geometry import FWD_IDX, build_axis
+
 from .config import EnvConfig
 from .lanes import LanesEnv
 
@@ -34,7 +35,7 @@ class HurdlesEnv(LanesEnv):
 
         hurdle_width = 0.7
         hurdle_thickness = 0.035
-        for i, (hurdle_position, hurdle_height) in enumerate(zip(HURDLE_POSITIONS, HURDLE_HEIGHTS)):
+        for hurdle_position, hurdle_height in zip(HURDLE_POSITIONS, HURDLE_HEIGHTS, strict=True):
             hurdle_top = bolt.UserGeomData(
                 name=f"hurdle_top_{hurdle_position}",
                 body_name=bolt.GROUND,
@@ -93,24 +94,10 @@ class HurdlesEnv(LanesEnv):
             colliders.append(bolt.convert_user_collider(hurdle_bot1))
             colliders.append(bolt.convert_user_collider(hurdle_bot2))
 
-    def _get_obs(self) -> torch.Tensor:
-        root_x = self.root_pos[:, FWD_IDX].unsqueeze(1)
-        # Positive means hurdle is ahead
-        hurdle_deltas = self.hurdle_positions.unsqueeze(0) - root_x
-        # Ignore passed hurdles
-        hurdle_deltas = torch.where(hurdle_deltas >= 0.0, hurdle_deltas, torch.full_like(hurdle_deltas, float("inf")))
-        # Get nearest hurdle distance + index
-        nearest_hurdle_dist, nearest_hurdle_idx = torch.min(hurdle_deltas, dim=1, keepdim=True)
-        # Gather nearest hurdle height
-        nearest_hurdle_height = self.hurdle_heights[nearest_hurdle_idx.squeeze(1)].unsqueeze(1)
-        # Handle case where all hurdles are passed
-        passed_all = torch.isinf(nearest_hurdle_dist)
-        nearest_hurdle_dist = torch.where(passed_all, torch.zeros_like(nearest_hurdle_dist), nearest_hurdle_dist)
-        nearest_hurdle_height = torch.where(passed_all, torch.zeros_like(nearest_hurdle_height), nearest_hurdle_height)
-
-        obs = torch.cat([
-            super()._get_obs(),
-            nearest_hurdle_dist,
-            nearest_hurdle_height
-        ], dim=1)
-        return obs.detach().clone()
+    def observe(self, q, v, activations, fiber_lengths, motors) -> torch.Tensor:
+        offsets = self.hurdle_positions - self.root_pos[:, FWD_IDX, None]
+        distance, index = offsets.masked_fill(offsets < 0, torch.inf).min(dim=1, keepdim=True)
+        height = self.hurdle_heights[index]
+        passed = distance.isinf()
+        return super().observe(q, v, activations, fiber_lengths, motors,
+                               suffix=(distance.masked_fill(passed, 0), height.masked_fill(passed, 0)))

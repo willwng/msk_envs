@@ -1,10 +1,11 @@
-import math
 from dataclasses import dataclass, field
 from typing import Literal
 
+from msk_envs.train.evaluation import ConfigWithEval
+
 
 @dataclass
-class PPOConfig:
+class PPOConfig(ConfigWithEval):
     """ Hyperparameter defaults follow musclemimic's fullbody setup """
 
     num_envs: int = 8192
@@ -22,7 +23,6 @@ class PPOConfig:
     num_mini_batches: int = 128
     """number of minibatches the rollout is split into per epoch"""
 
-    # ------------------------------------------------------------------ optim
     learning_rate: float = 4e-4
     """the learning rate of the actor and critic optimizers"""
 
@@ -66,7 +66,6 @@ class PPOConfig:
     max_grad_norm: float = 1.0
     """maximum gradient norm, clipped separately for the actor and the critic (<= 0 disables clipping)"""
 
-    # ------------------------------------------------------------- ppo losses
     gamma: float = 0.99
     """the discount factor gamma"""
 
@@ -85,7 +84,6 @@ class PPOConfig:
     value_loss_coef: float = 0.5
     """coefficient of the value loss (which is 0.5 * squared error)"""
 
-    # ------------------------------------------------------------- networks
     actor_hidden_dims: list[int] = field(default_factory=lambda: [1024] * 4)
     """hidden layer sizes of the actor MLP"""
 
@@ -111,7 +109,6 @@ class PPOConfig:
     learnable_std: bool = True
     """whether the action noise standard deviation is learned"""
 
-    # ------------------------------------------------------------ normalization
     obs_normalization: bool = True
     """whether to normalize observations by running mean/variance"""
 
@@ -130,7 +127,6 @@ class PPOConfig:
     bootstrap_truncations: bool = True
     """on time-limit truncation, add gamma * V(final_obs) to the reward instead of treating it as terminal"""
 
-    # ------------------------------------------------------------ misc/train
     cuda_graph: bool = True
     """Capture a full fixed-size CUDA minibatch update, including gradient clipping and optimizers."""
     compile: bool = True
@@ -146,20 +142,3 @@ class PPOConfig:
     """the interval (in iterations) to log the metrics"""
 
     checkpoint_path: str = ""
-
-    # -------------------------------------------------------------- evaluation
-    num_eval_envs: int = 1
-    eval_freq: int = 100
-    """Score deterministic episodes every N iterations. Zero disables scoring."""
-    eval_seed: int = 997
-    """Fixed evaluation seed, independent of training."""
-    record_freq: int = 250
-    """Save dashboard animations every N iterations. Zero disables recording."""
-    record_analytics: bool = False
-    """Also export frame data and analytics PDFs on recording iterations."""
-    record_fps: float = 100.0
-    """FPS for recordings (independent of the policy control rate)."""
-
-    def __post_init__(self):
-        if not math.isfinite(self.record_fps) or self.record_fps <= 0:
-            raise ValueError("record_fps must be finite and positive")

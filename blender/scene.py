@@ -46,7 +46,6 @@ def clear_scene():
     for action in bpy.data.actions:
         bpy.data.actions.remove(action)
 
-    return
 
 
 def setup_lighting():
@@ -57,7 +56,6 @@ def setup_lighting():
     sun_light.data.energy = 5.5
     sun_light.data.angle = 0.0873  # 5 deg
     sun_light.rotation_euler = (0.785, 0, 0.785)
-    return
 
 
 def setup_sky():
@@ -102,4 +100,3 @@ def reset_scene():
     clear_scene()
     setup_lighting()
     setup_sky()
-    return

@@ -5,7 +5,7 @@ The mesh has a vertex for each tube cross-section of each muscle (muscle_style.n
 as many "data" vertices whose positions carry (radius, value, fiber weight) of the matching cross-section. A Mesh
 Cache modifier plays the recorded positions (a .pc2 file next to the .blend), then a Geometry Nodes modifier copies the
 data onto the path vertices, deletes the data vertices and turns the paths into tubes. The shape follows
-msk_envs/muscle_style.py, like the dashboard: "tubes" (thick bellies, thin tendons) or "lines" (thin tubes of constant
+msk_envs/record/muscle_style.py, like the dashboard: "tubes" (thick bellies, thin tendons) or "lines" (thin tubes of constant
 radius, tendons in the tendon color) or "capsules" (a capsule per segment between path points: a tube through them with
 a sphere at each joint, as the dashboard drew muscles before). With tendons=False, the whole muscle-tendon path is
 drawn as fibers (one belly along all of it, for tubes) in the value color.
@@ -17,7 +17,7 @@ from typing import Callable
 import bpy
 import numpy as np
 
-from msk_envs import muscle_style
+from msk_envs.record import muscle_style
 from util import add_object, write_pc2
 
 
@@ -85,7 +85,7 @@ def sample_tubes(anim: dict, color_by: str = "activation", only=None, style: str
             # Without tendons, the whole path is fibers
             frac = muscle_style.tendon_fraction(mdata["path_length"][i], mdata["tendon_length"][i]) if tendons else 0.0
             belly = muscle_style.belly_radius(muscles[i]["max_isometric_force"], 1.0, mdata["fiber_length"][i],
-                                              muscles[i].get("optimal_fiber_length"))
+                                              muscles[i]["optimal_fiber_length"])
             c, radius, fiber = shape.sample(points[adr[i]:adr[i + 1]], n, frac, belly)
             centers[f, s:s + n] = c
             data[f, s:s + n, 0] = radius

@@ -103,7 +103,7 @@ def build_colliders(anim: dict, root, col, material, frames: np.ndarray, which: 
 
 
 def build_wrap_surfaces(anim: dict, root, col, material, frames: np.ndarray):
-    surfaces = anim.get("wrap_surfaces", [])
+    surfaces = anim["wrap_surfaces"]
     if not surfaces:
         return []
     X = np.array([f["wrap_surfaces"] for f in anim["frames"]], dtype=np.float64)

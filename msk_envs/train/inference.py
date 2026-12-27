@@ -1,8 +1,7 @@
 """
-Inference policies (observations -> actions) from training checkpoints, for TD3, SAC, SAPO and PPO.
-
-    policy = load_policy("models/<exp>/<exp>_<step>.pt")  # deterministic=True for the mean action
-    actions = policy(obs)  # sampled, for the stochastic policies (SAC, PPO)
+Inference only policies from training checkpoints, all training algorithms handled here
+    policy = load_policy(checkpoint_path) # deterministic=True for the mean action
+    actions = policy(obs)
 """
 import torch
 import torch.nn as nn
@@ -14,11 +13,6 @@ from msk_envs.train.nets.ppo_networks import PPOActor
 
 
 class InferencePolicy(nn.Module):
-    """
-    An actor with the observation normalizer it was trained with, in eval mode. Stochastic policies (SAC, PPO) sample
-    actions unless [deterministic], in which case they use the mean; TD3's policy is deterministic.
-    """
-
     def __init__(self, actor: nn.Module, obs_normalizer: nn.Module, algo: str, deterministic: bool = False,
                  obs_clip: float | None = None):
         super().__init__()
@@ -38,16 +32,6 @@ class InferencePolicy(nn.Module):
         if self.algo == "ppo" and not self.deterministic:
             return self.actor.act_inference(x)
         return self.actor(x)
-
-
-def _detect_algo(actor_state: dict) -> str:
-    if "log_std" in actor_state:
-        return "ppo"
-    if "fc_logstd.weight" in actor_state:
-        return "sac"
-    if "fc_mu.0.weight" in actor_state:
-        return "td3"
-    raise ValueError("Unsupported checkpoint: only TD3, SAC, SAPO and PPO policies can be loaded for inference")
 
 
 def _build_actor(algo: str, actor_state: dict, args: dict) -> nn.Module:
@@ -75,7 +59,6 @@ def _build_actor(algo: str, actor_state: dict, args: dict) -> nn.Module:
             stable_tanh=args.get("stable_tanh", legacy),
             n_obs=actor_state["net.0.weight"].shape[-1],
             n_act=actor_state["fc_mu.0.weight"].shape[0],
-            num_envs=args["num_envs"],
             log_std_max=args["log_std_max"],
             log_std_min=args["log_std_min"],
             use_tanh=args["use_tanh"],
@@ -84,6 +67,8 @@ def _build_actor(algo: str, actor_state: dict, args: dict) -> nn.Module:
             action_scale=args.get("action_scale"),  # restored from the state dict either way
             action_bias=args.get("action_bias"),
         )
+    if algo != "ppo":
+        raise ValueError(f"Unsupported algorithm: {algo}")
     return PPOActor(
         n_obs=actor_state["actor.0.weight"].shape[-1],
         n_act=actor_state["log_std"].shape[0],
@@ -99,14 +84,10 @@ def _build_actor(algo: str, actor_state: dict, args: dict) -> nn.Module:
 
 def policy_from_checkpoint(checkpoint: dict, deterministic: bool = False) -> InferencePolicy:
     """
-    Inference policy (on the CPU) from a checkpoint's "args" (training config), "actor_state_dict" and
-    "obs_normalizer_state", e.g. a loaded checkpoint file or a trainer's current state
+    Build a CPU inference policy from the saved algorithm, configuration, actor and observation normalizer.
     """
     actor_state = checkpoint["actor_state_dict"]
-    algo = _detect_algo(actor_state)
-    # A PPO warm start still needs the unsquashed PPO sampling path.
-    if algo == "sac" and checkpoint.get("algo") == "sapo":
-        algo = "sapo"
+    algo = checkpoint["algo"]
     actor = _build_actor(algo, actor_state, checkpoint["args"])
     actor.load_state_dict(actor_state)
 

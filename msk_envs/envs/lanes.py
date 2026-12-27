@@ -1,8 +1,9 @@
 import torch
 
-from msk_envs.geometry import UP_IDX, SIDE_IDX, FWD_IDX, build_axis, rotate_vec
-from msk_envs.envs.utils.rewards import velocity_reward, joint_penalty, mid_lane_reward, has_fallen, \
-    muscle_passive_penalty
+from msk_envs.geometry import FWD_IDX, SIDE_IDX, UP_IDX, build_axis
+from msk_envs.envs.utils.rewards import (
+    facing_direction, has_fallen, joint_penalty, mid_lane_reward, muscle_passive_penalty, velocity_reward,
+)
 from msk_envs.envs.utils.scene_settings import SceneSettings
 from .base import MSKEnv
 
@@ -29,55 +30,23 @@ class LanesEnv(MSKEnv):
         self.fwd_axis = torch.tensor(build_axis(FWD_IDX, 1.0), device=self.device).unsqueeze(0)
         self.toes_ids = [self.body_id_lookup["toes_l"], self.body_id_lookup["toes_r"]]
         self.cos_angle_threshold = torch.cos(torch.deg2rad(torch.tensor(self.angle_tolerance, device=self.device)))
-        # Observations exclude the forward root position, so the policy is invariant to progress along the lane
         self.obs_qpos_ids = self._qpos_ids_excluding("pelvis_tx")
         self.max_distance_reached = 0.0
 
-    def _get_obs(self) -> torch.Tensor:
-        """
-        Observations space:
-         1. Muscle activations, fiber lengths
-         2. Actuator activations
-         3. Joint positions (q), excluding forward position
-         4. Joint velocities (qv)
-        """
-        obs = torch.cat([
-            self.muscle_activations,
-            self.muscle_norm_fiber_lengths,
-            self.actuator_activations,
-            self.joint_positions[:, self.obs_qpos_ids],
-            self.joint_velocities,
-        ], dim=1)
-        return obs.detach().clone()
-
-    def _compute_raw_reward_dict(self):
-        rew_vel = velocity_reward(self.body_velocities, self.root_id, FWD_IDX, linear=True)
-        rew_mid_lane = mid_lane_reward(self.root_pos)
-
-        # Joint passive penalty
-        squared_penalties = False
-        rew_muscle_passive = muscle_passive_penalty(
-            self.muscle_passive_length_multiplier, threshold=0.1, squared=squared_penalties)
-        rew_spring = joint_penalty(self.ufrc_spring, squared=squared_penalties)
-        rew_damper = joint_penalty(self.ufrc_damper, squared=squared_penalties)
-        rew_limit = joint_penalty(self.ufrc_limit, squared=squared_penalties)
-
-        self.reward_dict = {
-            "rew_vel": rew_vel.detach(),
-            "rew_mid_lane": rew_mid_lane.detach(),
-            "rew_spring": rew_spring.detach(),
-            "rew_damper": rew_damper.detach(),
-            "rew_limit": rew_limit.detach(),
-            "rew_muscle_passive": rew_muscle_passive.detach(),
+    def lane_rewards(self, velocities, root_pos, limit_torques) -> dict:
+        return {
+            "rew_vel": velocity_reward(velocities, self.root_id, FWD_IDX, linear=True),
+            "rew_mid_lane": mid_lane_reward(root_pos[:, SIDE_IDX]),
+            "rew_limit": joint_penalty(limit_torques),
         }
 
-    def _facing_direction(self, body_rot):
-        body_fwd = rotate_vec(body_rot, self.fwd_axis)
-        body_fwd = body_fwd[:, [FWD_IDX, SIDE_IDX]]  # Only care about x/z components
-        body_fwd = body_fwd / torch.norm(body_fwd, dim=1, keepdim=True)
-        body_fwd_dot_target = torch.sum(body_fwd * self.target_facing, dim=1)
-        facing_direction = body_fwd_dot_target >= self.cos_angle_threshold
-        return facing_direction.detach()
+    def _compute_raw_reward_dict(self):
+        self.reward_dict = self.lane_rewards(self.body_velocities, self.root_pos, self.ufrc_limit)
+        self.reward_dict.update(
+            rew_spring=joint_penalty(self.ufrc_spring),
+            rew_damper=joint_penalty(self.ufrc_damper),
+            rew_muscle_passive=muscle_passive_penalty(self.muscle_passive_length_multiplier, threshold=0.1),
+        )
 
     def _get_lane_terminated(self) -> torch.Tensor:
         return self.lane_terminated(self.body_positions, self.body_rotations)
@@ -86,31 +55,19 @@ class LanesEnv(MSKEnv):
         """ Fallen, a toe out of the lane, or the pelvis not facing the target direction """
         fallen = has_fallen(root_pos=positions[:, self.root_id], ground_rotation=self.ground_rotation)
 
-        toes_out = torch.zeros_like(fallen, dtype=torch.bool)
-        for body_idx in self.toes_ids:
-            body_pos = positions[:, body_idx]
-            toes_out |= (torch.abs(body_pos[:, SIDE_IDX]) > self.lane_width)
-
-        not_facing_direction = ~self._facing_direction(rotations[:, self.root_id])
-        return fallen | toes_out | not_facing_direction
+        left, right = self.toes_ids
+        toes_out = ((positions[:, left, SIDE_IDX].abs() > self.lane_width) |
+                    (positions[:, right, SIDE_IDX].abs() > self.lane_width))
+        facing = facing_direction(rotations[:, self.root_id], self.fwd_axis, self.target_facing, self.cos_angle_threshold)
+        return fallen | toes_out | ~facing
 
     def _get_terminated(self):
-        return self._get_lane_terminated().float().detach()
+        return self._get_lane_terminated().float()
 
     def scene_settings(self, world_id: int = 0) -> SceneSettings:
-        if self.ground_rotation[3] == 1:  # Flat ground
-            return SceneSettings(
-                lanes=True,
-                lane_width=self.lane_width,
-                meter_markers=True,
-                axes=False
-            )
-        else:
-            return SceneSettings(
-                lanes=False,
-                meter_markers=False,
-                axes=False
-            )
+        if self.ground_rotation[3] != 1:
+            return SceneSettings()
+        return SceneSettings(lanes=True, lane_width=self.lane_width, meter_markers=True)
 
     def update_metrics(self) -> None:
         max_forward = self.root_pos[:, FWD_IDX].max()
@@ -142,7 +99,7 @@ class SideShuffleEnv(LanesEnv):
         right_toe_x = self.body_positions[:, self.toes_ids[1], FWD_IDX]
         right_toe_crossed = right_toe_x > left_toe_x
 
-        return (self._get_lane_terminated() | right_toe_crossed).float().detach()
+        return (self._get_lane_terminated() | right_toe_crossed).float()
 
 
 class HopEnv(LanesEnv):
@@ -163,4 +120,4 @@ class HopEnv(LanesEnv):
         left_knee_angle = self.joint_positions[:, self.left_knee_qpos_idx]
         left_knee_extended = left_knee_angle > self.left_knee_min_angle
 
-        return (self._get_lane_terminated() | left_toe_on_ground | left_knee_extended).float().detach()
+        return (self._get_lane_terminated() | left_toe_on_ground | left_knee_extended).float()
